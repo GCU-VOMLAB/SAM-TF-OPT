@@ -156,7 +156,6 @@ class OptimizationPanel(BasePanel):
         # 3. Check 버튼 연결 (필요 시 시그널 발생)
         self.check_btn.clicked.connect(lambda: self.check_sam.emit())
 
-
     def set_image_by_path(self, file_path):
         """파일 경로를 받아 이미지를 로드하고 표시"""
         if os.path.exists(file_path):

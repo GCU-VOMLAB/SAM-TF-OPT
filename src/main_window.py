@@ -1,5 +1,7 @@
-import sys
 import os
+from datetime import datetime
+from PIL import Image
+import numpy as np
 
 # VTK 환경 설정
 os.environ['LIBGL_ALWAYS_SOFTWARE'] = '1'
@@ -180,14 +182,84 @@ class VolumeRenderingMainWindow(QMainWindow):
 
         print(f"Captured Image Size: {img_width} x {img_height}")
 
+        # 4. 데이터 파싱 및 좌표 변환
+        # points_data 구조: [{'pos': (179, 292), 'type': 'positive'}, ...]
         
+        input_points = []
+        input_labels = []
+
+        for pt in points_data:
+            # 딕셔너리에서 좌표와 타입 추출
+            vtk_x, vtk_y = pt['pos']
+            p_type = pt['type']
+            
+            # [중요] 좌표 변환
+            # VTK 렌더러(Pick)는 좌하단(Bottom-Left)이 (0,0)입니다.
+            # 이미지는 좌상단(Top-Left)이 (0,0)이므로 Y축을 뒤집어야 합니다.
+            img_x = int(vtk_x)
+            img_y = int(img_height - vtk_y) 
+            
+            # 이미지 범위를 벗어나지 않도록 클램핑(안전장치)
+            img_x = max(0, min(img_x, img_width - 1))
+            img_y = max(0, min(img_y, img_height - 1))
+
+            input_points.append([img_x, img_y])
+            
+            # 라벨 변환 (SAM 요구사항: Positive=1, Negative=0)
+            label = 1 if p_type == 'positive' else 0
+            input_labels.append(label)
+
+        print(f"SAM Input Points: {input_points}")
+        print(f"SAM Input Labels: {input_labels}")
+
+        self.sam_model.predict_async(image_path, input_points, input_labels)
 
     # --- SAM 관련 핸들러들 ---
     def on_mask(self, mask):
         if mask is None:
-            print("No mask")
+            self.statusBar().showMessage("SAM Result: No mask generated.")
+            print("No mask result.")
             return
-        print("Got mask:", mask.shape)
+
+        print(f"SAM Result Mask Shape: {mask.shape}")
+        
+        # ---------------------------------------------------------
+        # 1. 마스크 저장 로직 (resources/masks 폴더)
+        # ---------------------------------------------------------
+
+
+        # 폴더가 없으면 생성
+        save_dir = "./resources/masks"
+        os.makedirs(save_dir, exist_ok=True)
+
+        # 파일명 생성 (mask_YYYYMMDD_HHMMSS.png)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        file_name = f"mask_{timestamp}.png"
+        file_path = os.path.join(save_dir, file_name)
+
+        try:
+            # Boolean(True/False) -> uint8(255/0) 변환
+            # True 부분은 255(흰색), False 부분은 0(검은색)이 됨
+            mask_uint8 = (mask * 255).astype(np.uint8)
+            
+            # 이미지로 저장
+            Image.fromarray(mask_uint8).save(file_path)
+            
+            print(f"✅ Mask saved successfully at: {file_path}")
+            self.statusBar().showMessage(f"Mask saved: {file_name}")
+            
+            # [중요] 경로가 필요하다면 여기서 멤버 변수에 저장하거나 다른 함수로 전달
+            self.current_mask_path = file_path 
+
+        except Exception as e:
+            print(f"❌ Failed to save mask: {e}")
+            self.statusBar().showMessage("Error saving mask file.")
+
+        # ---------------------------------------------------------
+        # 2. UI 시각화 (기존 로직)
+        # ---------------------------------------------------------
+        if hasattr(self.optimization_panel, 'set_image_by_path'):
+            self.optimization_panel.set_image_by_path(self.current_mask_path)
 
     def on_sam_error(self, msg):
         print("SAM error:", msg)
