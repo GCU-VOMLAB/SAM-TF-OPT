@@ -106,7 +106,6 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.tf_panel.clipping_changed.connect(self.on_clipping_changed)
         self.tf_panel.clipping_enabled_changed.connect(self.on_clipping_enabled_changed)
 
-
         # Optimization Panel 시그널
         self.optimization_panel.set_mode_changed.connect(self.on_set_mode_changed)
         self.optimization_panel.point_type_changed.connect(self.on_point_type_changed)
@@ -118,15 +117,14 @@ class VolumeRenderingMainWindow(QMainWindow):
     def on_set_mode_changed(self, enabled):
         """Set 모드 변경 시 데이터 및 화면 강제 초기화"""
         
-        # 1. 데이터 초기화 (OptimizationPanel의 데이터 리스트 비우기)
-        # 켜거나 끌 때 무조건 기존 점 데이터를 날려버립니다.
+        # 1. 데이터 초기화
         self.optimization_panel.picked_points = []
-        self.optimization_panel.points_updated.emit([]) # 변경 사항 전파
+        self.optimization_panel.points_updated.emit([])
 
-        # 2. 화면 초기화 (RenderingPanel의 오버레이 점 비우기)
-        if hasattr(self.rendering_panel, 'overlay'):
-            self.rendering_panel.overlay.clear_points() # 화면의 점 삭제
-            self.rendering_panel.set_overlay_visible(enabled) # 모드에 따라 보이기/숨기기
+        # 2. VTK 오버레이 초기화
+        if self.rendering_panel.vtk_renderer:
+            self.rendering_panel.vtk_renderer.clear_overlay_points()
+            self.rendering_panel.set_overlay_visible(enabled)
 
         # 3. VTK 상호작용 설정
         if self.rendering_panel.vtk_renderer:
@@ -140,13 +138,15 @@ class VolumeRenderingMainWindow(QMainWindow):
         if self.rendering_panel.vtk_renderer:
             self.rendering_panel.vtk_renderer.current_pick_type = p_type
 
-    def on_point_2d_picked(self, x, y):
-        """점이 찍혔을 때 데이터 저장 및 오버레이 갱신"""
+    def on_point_2d_picked(self, vtk_x, vtk_y):
+        """점이 찍혔을 때 - VTK 좌표 그대로 사용"""
         p_type = self.optimization_panel.current_point_type
-        # 데이터 저장
-        self.optimization_panel.picked_points.append({'pos': (x, y), 'type': p_type})
-        # 렌더링 화면에 그리기
-        self.rendering_panel.add_point_2d(x, y, p_type)
+        
+        # 데이터 저장 (VTK 좌표)
+        self.optimization_panel.picked_points.append({'pos': (vtk_x, vtk_y), 'type': p_type})
+        
+        # VTK 오버레이에 점 추가 (VTK 좌표 그대로)
+        self.rendering_panel.add_point_2d(vtk_x, vtk_y, p_type)
 
     # --- 볼륨 핸들러들 ---
     def on_volume_loaded(self, volume_data):
@@ -174,18 +174,15 @@ class VolumeRenderingMainWindow(QMainWindow):
             self.rendering_panel.vtk_renderer.set_light_position('key', x, y, z)
 
     def on_follow_camera_changed(self, enabled):
-        """Follow Camera 변경"""
         self.rendering_panel.vtk_renderer.set_follow_camera(enabled)
 
     def on_ambient_color_changed(self, r, g, b):
-        """Ambient 색상 변경"""
         self.rendering_panel.vtk_renderer.set_ambient_color(r, g, b)
+
     def on_diffuse_color_changed(self, r, g, b):
-        """Diffuse 색상 변경"""
         self.rendering_panel.vtk_renderer.set_diffuse_color(r, g, b)
 
     def on_specular_color_changed(self, r, g, b):
-        """Specular 색상 변경"""
         self.rendering_panel.vtk_renderer.set_specular_color(r, g, b)
         
     def on_clipping_changed(self, axis, min_val, max_val):

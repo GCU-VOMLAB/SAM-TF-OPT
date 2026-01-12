@@ -1,3 +1,9 @@
+"""
+VTK Volume Renderer with Native 2D Overlay
+- Qt 오버레이 대신 VTK 자체 2D 렌더링 사용
+- OS 독립적으로 동작
+"""
+
 import numpy as np
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QLabel
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -5,6 +11,7 @@ from src.gui.rendering.clipping_manager import VolumeClippingManager
 from src.gui.rendering.screenshot_manager import ScreenshotManager
 from src.gui.rendering.camera_controller import CameraController
 from src.gui.rendering.lighting_manager import LightingManager
+import sys
 
 import traceback
 try:
@@ -16,9 +23,95 @@ except ImportError:
     VTK_AVAILABLE = False
     print("VTK 라이브러리가 설치되지 않았습니다.")
 
+
+class VTKPointOverlay:
+    """VTK 네이티브 2D 포인트 오버레이 - OS 독립적"""
+    
+    def __init__(self, renderer):
+        self.renderer = renderer
+        self.points_data = []  # [(x, y, type), ...]
+        self.actors = []       # vtkActor2D 리스트
+        self.visible = False
+    
+    def add_point(self, x, y, point_type):
+        """2D 포인트 추가 (VTK 디스플레이 좌표 기준)"""
+        self.points_data.append((x, y, point_type))
+        
+        # 색상 설정
+        if point_type == "positive":
+            color = (0.13, 0.59, 0.95)  # 파란색
+        else:
+            color = (0.96, 0.26, 0.21)  # 빨간색
+        
+        # 포인트를 위한 원 생성
+        circle_source = vtk.vtkRegularPolygonSource()
+        circle_source.SetNumberOfSides(20)  # 원처럼 보이게
+        circle_source.SetRadius(8)  # 반지름 8픽셀
+        circle_source.SetCenter(0, 0, 0)
+        circle_source.Update()
+        
+        # 2D 매퍼
+        mapper = vtk.vtkPolyDataMapper2D()
+        mapper.SetInputConnection(circle_source.GetOutputPort())
+        
+        # 2D 액터
+        actor = vtk.vtkActor2D()
+        actor.SetMapper(mapper)
+        actor.GetProperty().SetColor(color)
+        actor.GetProperty().SetOpacity(0.9)
+        actor.SetPosition(x, y)  # VTK 디스플레이 좌표 (좌하단 기준)
+        
+        # 외곽선용 원
+        outline_source = vtk.vtkRegularPolygonSource()
+        outline_source.SetNumberOfSides(20)
+        outline_source.SetRadius(9)
+        outline_source.SetCenter(0, 0, 0)
+        outline_source.GeneratePolygonOff()  # 외곽선만
+        outline_source.Update()
+        
+        outline_mapper = vtk.vtkPolyDataMapper2D()
+        outline_mapper.SetInputConnection(outline_source.GetOutputPort())
+        
+        outline_actor = vtk.vtkActor2D()
+        outline_actor.SetMapper(outline_mapper)
+        outline_actor.GetProperty().SetColor(1, 1, 1)  # 흰색 외곽선
+        outline_actor.GetProperty().SetLineWidth(2)
+        outline_actor.SetPosition(x, y)
+        
+        # 렌더러에 추가
+        if self.visible:
+            self.renderer.AddActor2D(outline_actor)
+            self.renderer.AddActor2D(actor)
+        
+        self.actors.append((actor, outline_actor))
+    
+    def clear_points(self):
+        """모든 포인트 제거"""
+        for actor, outline_actor in self.actors:
+            self.renderer.RemoveActor2D(actor)
+            self.renderer.RemoveActor2D(outline_actor)
+        self.actors = []
+        self.points_data = []
+    
+    def set_visible(self, visible):
+        """오버레이 표시/숨김"""
+        self.visible = visible
+        for actor, outline_actor in self.actors:
+            if visible:
+                self.renderer.AddActor2D(outline_actor)
+                self.renderer.AddActor2D(actor)
+            else:
+                self.renderer.RemoveActor2D(actor)
+                self.renderer.RemoveActor2D(outline_actor)
+    
+    def get_points(self):
+        """저장된 포인트 데이터 반환"""
+        return self.points_data.copy()
+
+
 class VTKVolumeRenderer(QWidget):
-    camera_angles_changed = pyqtSignal(float, float)  # (longitude°, latitude°)
-    point_2d_picked = pyqtSignal(int, int)            # (x, y) Qt 기준 2D 좌표 시그널
+    camera_angles_changed = pyqtSignal(float, float)
+    point_2d_picked = pyqtSignal(int, int)  # VTK 디스플레이 좌표 (좌하단 기준)
 
     def __init__(self):
         super().__init__()
@@ -44,23 +137,23 @@ class VTKVolumeRenderer(QWidget):
         self.picking_enabled = False
         self.current_pick_type = "positive"
         self.picking_observer_tag = None
-        # ------------------------
+        
+        # ✅ VTK 네이티브 2D 오버레이
+        self.point_overlay = VTKPointOverlay(self.renderer)
 
         # 렌더링 데이터
-        self.volume_data = None              # 원본 볼륨 데이터
-        self.voxel_spacing = (1.0, 1.0, 1.0) # [x, y, z] 복셀 간격
+        self.volume_data = None
+        self.voxel_spacing = (1.0, 1.0, 1.0)
 
-        self.class_transfer_functions = {}   # {class_id: tf_array}
-        self.class_volumes = {}          # {class_id: vtkVolume}
-        self.class_mappers = {}          # {class_id: vtkSmartVolumeMapper}
-        self.class_properties = {}       # {class_id: vtkVolumeProperty}
+        self.class_transfer_functions = {}
+        self.class_volumes = {}
+        self.class_mappers = {}
+        self.class_properties = {}
         
-        # 렌더링 객체들
         self.standard_volume = None
         self.standard_property = None
         self.standard_mapper = None
         
-        # 기타 설정
         self.current_sample_distance = 0.5
 
         self.clipping_manager = VolumeClippingManager(self)
@@ -68,13 +161,14 @@ class VTKVolumeRenderer(QWidget):
         self.camera_controller = CameraController(self)
         self.lighting_manager = LightingManager(self)
         
-        # 초기화
         self.setup_renderer()
         self.setup_interactor()
 
     def cleanup(self):
         """VTK 리소스 정리"""
         try:
+            if hasattr(self, 'point_overlay'):
+                self.point_overlay.clear_points()
             if hasattr(self, 'renderer') and self.renderer:
                 camera = self.renderer.GetActiveCamera()
                 if camera:
@@ -83,81 +177,77 @@ class VTKVolumeRenderer(QWidget):
         except:
             pass
 
-    # --- 피킹 및 카메라 제어 (핵심 수정 부분) ---
+    # ============================================================
+    # 2D 오버레이 관련 메서드
+    # ============================================================
+    
+    def add_overlay_point(self, vtk_x, vtk_y, point_type):
+        """VTK 좌표계로 포인트 추가 (좌하단 기준)"""
+        self.point_overlay.add_point(vtk_x, vtk_y, point_type)
+        self.vtk_widget.GetRenderWindow().Render()
+        print(f"[VTK Overlay] Point added at ({vtk_x}, {vtk_y}) type={point_type}")
+    
+    def clear_overlay_points(self):
+        """오버레이 포인트 모두 제거"""
+        self.point_overlay.clear_points()
+        self.vtk_widget.GetRenderWindow().Render()
+    
+    def set_overlay_visible(self, visible):
+        """오버레이 표시/숨김"""
+        self.point_overlay.set_visible(visible)
+        self.vtk_widget.GetRenderWindow().Render()
+
+    # ============================================================
+    # 피킹 및 카메라 제어
+    # ============================================================
 
     def set_interaction_enabled(self, enabled):
-        """카메라 조작 활성화/비활성화 (잠금 기능)"""
+        """카메라 조작 활성화/비활성화"""
         if enabled:
-            # 일반적인 카메라 스타일로 복구
             style = vtk.vtkInteractorStyleTrackballCamera()
             self.interactor.SetInteractorStyle(style)
-            # 카메라 변경 이벤트 다시 연결
             self.renderer.GetActiveCamera().AddObserver('ModifiedEvent', self.on_camera_modified)
         else:
-            # 빈 스타일을 적용하여 마우스 드래그 시 카메라 이동을 차단함
             from vtkmodules.vtkInteractionStyle import vtkInteractorStyleUser
             style = vtkInteractorStyleUser()
             self.interactor.SetInteractorStyle(style)
         
-        # 스타일 변경 후 클릭 이벤트를 다시 등록해야 함
         self.setup_picking_observer()
 
     def set_picking_enabled(self, enabled):
         """피킹 모드 활성화 여부"""
         self.picking_enabled = enabled
+        self.point_overlay.set_visible(enabled)
+        self.vtk_widget.GetRenderWindow().Render()
 
     def setup_picking_observer(self):
-        """마우스 클릭 이벤트 관찰자 설정 (중복 방지 적용)"""
-        # ✅ [수정] 기존 Observer가 있다면 제거하여 중복 등록 방지
+        """마우스 클릭 이벤트 관찰자 설정"""
         if self.picking_observer_tag is not None:
             self.interactor.RemoveObserver(self.picking_observer_tag)
             self.picking_observer_tag = None
 
-        # 이벤트를 우선적으로 가로채기 위해 높은 우선순위(10.0) 설정하고 태그 저장
         self.picking_observer_tag = self.interactor.AddObserver(
             "LeftButtonPressEvent", self.on_left_button_press, 10.0
         )
 
     def on_left_button_press(self, obj, event):
-        """마우스 클릭 시 좌표 추출 (OS별 보정 완벽 적용)"""
+        """마우스 클릭 시 좌표 추출 - VTK 네이티브 좌표 사용"""
         if not self.picking_enabled:
             return
         
-        from PyQt6.QtGui import QCursor
+        # ✅ VTK interactor에서 직접 디스플레이 좌표 가져오기
+        # 이 좌표는 VTK 렌더 윈도우 기준 (좌하단이 원점)
+        click_pos = self.interactor.GetEventPosition()
+        vtk_x, vtk_y = click_pos[0], click_pos[1]
         
-        # 1. Qt 글로벌 좌표 가져오기
-        global_pos = QCursor.pos()
+        # 시그널 발생 (VTK 좌표 그대로)
+        self.point_2d_picked.emit(vtk_x, vtk_y)
         
-        # 2. 위젯 기준 로컬 좌표로 변환 (Qt의 논리 좌표계 사용)
-        local_pos = self.vtk_widget.mapFromGlobal(global_pos)
-        
-        qt_x = local_pos.x()
-        qt_y = local_pos.y()
-        
-        # 3. Device Pixel Ratio (DPI) 확인
-        dpr = self.vtk_widget.devicePixelRatioF()
-        
-        # ✅ [핵심 수정] Windows 및 Linux HiDPI 보정
-        # VTK 9.x 버전대와 PyQt6 조합 시, OS 설정에 따라 좌표계가 다를 수 있음
-        # import sys
-        # if sys.platform == 'win32':
-        #     if qt_x > self.vtk_widget.width() or qt_y > self.vtk_widget.height():
-        #         qt_x = int(qt_x / dpr)
-        #         qt_y = int(qt_y / dpr)
-        # elif sys.platform.startswith('linux'):
-        #     # 리눅스: dpr이 1.0보다 크면(HiDPI) 물리 픽셀로 변환해야 할 수 있음
-        #      if dpr > 1.0:
-        #         # Qt 오버레이는 논리 좌표를 쓰므로 그대로 두는 게 맞을 확률이 높음.
-        #         # 하지만 점이 엉뚱한 곳에 찍힌다면 아래 주석을 해제하여 테스트.
-        #         # qt_x = int(qt_x * dpr)
-        #         # qt_y = int(qt_y * dpr)
-        #         pass
+        print(f"[PICK] VTK display coords: ({vtk_x}, {vtk_y})")
 
-        # 시그널 발생
-        self.point_2d_picked.emit(int(qt_x), int(qt_y))
-        print(f"[INFO] Picked at: ({qt_x}, {qt_y}) [DPR: {dpr}]")
-
-    # --- 기존 메서드 유지 ---
+    # ============================================================
+    # 기존 메서드들
+    # ============================================================
 
     def set_clipping_range(self, axis_index, min_pos, max_pos):
         if self.clipping_manager:
@@ -331,12 +421,10 @@ class VTKVolumeRenderer(QWidget):
         render_window.SetMultiSamples(8)
 
     def setup_interactor(self):
-        # 기본 스타일 설정
         style = vtk.vtkInteractorStyleTrackballCamera()
         self.interactor.SetInteractorStyle(style)
         style.SetMotionFactor(2.0)
         self.renderer.GetActiveCamera().AddObserver('ModifiedEvent', self.on_camera_modified)
-        # 피킹 옵저버 활성화
         self.setup_picking_observer()
 
     def on_camera_modified(self, obj, event):

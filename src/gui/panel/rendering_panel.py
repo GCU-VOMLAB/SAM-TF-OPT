@@ -1,81 +1,18 @@
 """
-간결화된 3D 렌더링 패널 - Standard 볼륨 렌더링 및 2D 포인트 오버레이 지원
-OptimizationPanel과 동일한 레이아웃 구조 적용
-버튼 기능 연결 완료
+간결화된 3D 렌더링 패널 - VTK 네이티브 2D 오버레이 사용
+Qt 오버레이 문제 해결을 위해 VTK 자체 2D 렌더링 기능 활용
 """
 
 from PyQt6.QtWidgets import (QVBoxLayout, QHBoxLayout, QLabel, QPushButton, 
                            QSlider, QRadioButton, QFrame, QMessageBox, QWidget, 
-                           QSizePolicy, QStackedLayout) 
-from PyQt6.QtCore import pyqtSignal, Qt, QPoint
-from PyQt6.QtGui import QPainter, QColor, QPen
+                           QSizePolicy) 
+from PyQt6.QtCore import pyqtSignal, Qt
 from src.gui.panel.base_panel import BasePanel
-import sys
-
-
-
-class PointOverlay(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        # 마우스 이벤트는 무시하고(아래 VTK로 전달), 배경은 투명하게
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        
-        # ✅ [중요] Linux/Windows 호환성을 위한 네이티브 윈도우 속성 해제/설정
-        # 복잡한 설정 다 빼고 기본 투명 위젯으로 동작하도록 합니다.
-        
-        self.setStyleSheet("background: transparent;")
-        self.points = []
-        self.show_overlay = False
-        self.hide() # 초기엔 숨김
-
-    def paintEvent(self, event):
-        """그리기 로직"""
-        if not self.show_overlay:
-            return
-
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        painter.fillRect(self.rect(), QColor(0, 0, 0, 0))
-        
-        # 다시 그리기 모드를 정상으로 복구
-        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-        
-        # ✅ [수정] 복잡한 배경 지우기 로직 제거 
-        # (WA_TranslucentBackground가 자동으로 처리함)
-        
-        if not self.points:
-            return
-
-        # 점 그리기
-        for x, y, p_type in self.points:
-            color = QColor(33, 150, 243, 255) if p_type == "positive" else QColor(244, 67, 54, 255)
-            
-            # 잘 보이게 외곽선(흰색) + 내부 색상
-            painter.setPen(QPen(QColor(255, 255, 255, 255), 2))
-            painter.setBrush(color)
-            
-            # 반지름 4 (지름 8) 크기의 원
-            painter.drawEllipse(QPoint(int(x), int(y)), 4, 4)
-
-    def clear_points(self):
-        """화면의 모든 점 제거"""
-        self.points = []
-        self.update()
-        
-        # Ubuntu에서는 명시적으로 repaint
-        if sys.platform.startswith('linux'):
-            self.repaint()
 
 
 class RenderingPanel(BasePanel):
-    """간결화된 3D 렌더링 패널 - 2D Overlay 지원
-    OptimizationPanel과 동일한 레이아웃 구조 적용
-    """
+    """3D 렌더링 패널 - VTK 네이티브 오버레이 사용"""
     
-    # 시그널 정의
     zoom_changed = pyqtSignal(float)
     camera_reset = pyqtSignal()
     sampling_rate_changed = pyqtSignal(float)
@@ -92,15 +29,13 @@ class RenderingPanel(BasePanel):
         super().__init__("3D Volume Rendering", collapsible=False)
         
     def cleanup(self):
-        """패널 정리 - VTK 리소스 해제"""
+        """패널 정리"""
         if hasattr(self, 'vtk_renderer') and self.vtk_renderer:
             self.vtk_renderer.cleanup()
 
     def setup_content(self):
-        """내용 설정 및 2D 오버레이 레이어 구성
-        OptimizationPanel과 동일한 구조로 맞춤
-        """
-        # 1. 헤더 영역 (OptimizationPanel과 동일)
+        """내용 설정"""
+        # 1. 헤더
         header_layout = QHBoxLayout()
         self.title_label = QLabel("🎮 3D Volume Rendering")
         self.title_label.setStyleSheet("font-size: 18px; font-weight: bold; padding: 10px;")
@@ -108,31 +43,12 @@ class RenderingPanel(BasePanel):
         header_layout.addStretch()
         self.content_layout.addLayout(header_layout)
         
-        # 2. VTK 렌더링 위젯 및 오버레이 (중첩 배치)
+        # 2. VTK 렌더러 (오버레이 내장)
         if self.vtk_renderer:
-            self.render_container = QWidget()
-            
-            # ✅ [핵심] QStackedLayout 사용: 위젯을 종이처럼 겹쳐서 배치
-            # StackAll 모드: 겹쳐진 모든 위젯을 동시에 보여줌 (투명도 지원)
-            self.stack_layout = QStackedLayout(self.render_container)
-            self.stack_layout.setStackingMode(QStackedLayout.StackingMode.StackAll)
-            self.stack_layout.setContentsMargins(0, 0, 0, 0)
-            
-            # (Layer 0) 바닥: VTK 렌더러
-            self.stack_layout.addWidget(self.vtk_renderer)
-            
-            # (Layer 1) 위: 오버레이 (자동으로 맨 위에 올라감)
-            self.overlay = PointOverlay()
-            self.overlay.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-            self.stack_layout.addWidget(self.overlay)
-            
-            # 컨테이너 스타일 및 배치
-            self.render_container.setStyleSheet("background-color: #000000; border: 1px solid #444;")
-            self.render_container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-            
-            self.content_layout.addWidget(self.render_container, stretch=1)
+            self.vtk_renderer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            self.content_layout.addWidget(self.vtk_renderer, stretch=1)
         
-        # --- 3 & 4. 카메라 및 줌 컨트롤 ---
+        # 3. 카메라 컨트롤
         camera_group, camera_layout = self.create_group_box("", "horizontal")
         camera_layout.setSpacing(8)
         camera_layout.setContentsMargins(10, 5, 10, 5)
@@ -158,7 +74,6 @@ class RenderingPanel(BasePanel):
         camera_layout.addWidget(self.zoom_out_btn)
         camera_layout.addWidget(self.reset_btn)
 
-        # 구분선
         line1 = QFrame()
         line1.setFrameShape(QFrame.Shape.VLine)
         line1.setStyleSheet("background-color: #444;")
@@ -177,7 +92,7 @@ class RenderingPanel(BasePanel):
 
         self.content_layout.addWidget(camera_group)
         
-        # --- 5. 렌더링 품질 컨트롤 ---
+        # 4. 샘플링 레이트
         quality_group, quality_layout = self.create_group_box("", "horizontal")
         quality_layout.setContentsMargins(10, 5, 10, 5)
         quality_layout.addWidget(QLabel("🔬 Sampling Rate:"))
@@ -194,7 +109,7 @@ class RenderingPanel(BasePanel):
         
         self.content_layout.addWidget(quality_group)
         
-        # --- 6. 렌더링 저장 컨트롤 ---
+        # 5. 저장 컨트롤
         save_group, save_layout = self.create_group_box("", "horizontal")
         save_layout.setContentsMargins(10, 5, 10, 5)
         
@@ -224,77 +139,51 @@ class RenderingPanel(BasePanel):
         
         self.content_layout.addWidget(save_group)
         
-        # VTK 렌더러 콜백 설정
         if self.vtk_renderer:
             self.vtk_renderer.update_zoom_callback = self.update_zoom_slider_from_camera
 
-    # --- 오버레이 제어 메서드 ---
+    # ============================================================
+    # 오버레이 제어 - VTK 네이티브 오버레이 사용
+    # ============================================================
 
-    # def resizeEvent(self, event):
-    #     """패널 크기 변경 시 오버레이 크기도 동기화"""
-    #     super().resizeEvent(event)
-    #     self.update_overlay_geometry()
-
-    def add_point_2d(self, x, y, p_type):
-        """2D 오버레이에 점 추가"""
-        if hasattr(self, 'overlay'):
-            self.overlay.points.append((x, y, p_type))
-            # 데이터 변경 후 다시 그리기 요청
-            self.overlay.update()
+    def add_point_2d(self, vtk_x, vtk_y, p_type):
+        """VTK 좌표계로 포인트 추가"""
+        if self.vtk_renderer:
+            self.vtk_renderer.add_overlay_point(vtk_x, vtk_y, p_type)
 
     def set_overlay_visible(self, visible):
-        """오버레이 활성화 및 초기화"""
-        if hasattr(self, 'overlay'):
-            self.overlay.show_overlay = visible
-            if visible:
-                self.overlay.show()
-                # 스택 레이아웃에서 맨 위로 명시적 이동 (안전장치)
-                self.stack_layout.setCurrentWidget(self.overlay)
-            else:
-                self.overlay.clear_points() # 기존 메서드가 없다면 points = [] 로 대체
-                self.overlay.hide()
+        """오버레이 표시/숨김"""
+        if self.vtk_renderer:
+            if not visible:
+                self.vtk_renderer.clear_overlay_points()
+            self.vtk_renderer.set_overlay_visible(visible)
 
-    # def update_overlay_geometry(self):
-    #     """오버레이 크기 동기화 - HiDPI 고려"""
-    #     if hasattr(self, 'overlay') and self.vtk_renderer:
-    #         # vtk_widget의 크기를 그대로 사용
-    #         width = self.vtk_renderer.vtk_widget.width()
-    #         height = self.vtk_renderer.vtk_widget.height()
-            
-    #         # HiDPI 디스플레이에서는 물리적 크기 사용
-    #         if sys.platform.startswith('linux'):
-    #             device_pixel_ratio = self.vtk_renderer.vtk_widget.devicePixelRatioF()
-    #             if device_pixel_ratio > 1.0:
-    #                 width = int(width / device_pixel_ratio)
-    #                 height = int(height / device_pixel_ratio)
-            
-    #         self.overlay.setGeometry(0, 0, width, height)
-    #         print(f"[DEBUG] Overlay geometry updated: {width}x{height}")
+    def clear_overlay(self):
+        """오버레이 클리어"""
+        if self.vtk_renderer:
+            self.vtk_renderer.clear_overlay_points()
 
-    # --- 데이터 및 렌더링 설정 메서드 ---
+    # ============================================================
+    # 데이터 및 렌더링 설정
+    # ============================================================
 
     def set_volume_data(self, volume_data):
-        """볼륨 데이터 설정"""
         if self.vtk_renderer:
             self.vtk_renderer.set_volume_data(volume_data)
 
     def update_transfer_function(self, tf_array):
-        """Transfer Function 업데이트"""
         if self.vtk_renderer:
             self.vtk_renderer.update_transfer_function_optimized(tf_array)
     
     def set_background_color(self, color1, color2=None):
-        """배경색 설정"""
         if self.vtk_renderer:
             self.vtk_renderer.set_background_color(color1, color2)
     
     def set_shading(self, enabled):
-        """쉐이딩 설정"""
         if self.vtk_renderer:
             self.vtk_renderer.set_shading(enabled)
     
     def set_lighting_property(self, property_type, value):
-        """조명 속성 설정"""
         if self.vtk_renderer:
             if property_type == "ambient":
                 self.vtk_renderer.set_ambient(value)
@@ -302,8 +191,10 @@ class RenderingPanel(BasePanel):
                 self.vtk_renderer.set_diffuse(value)
             elif property_type == "specular":
                 self.vtk_renderer.set_specular(value)
-    
-    # --- 카메라 조작 메서드 ---
+
+    # ============================================================
+    # 카메라 조작
+    # ============================================================
 
     def zoom_in(self):
         current_value = self.zoom_slider.value()
@@ -347,8 +238,10 @@ class RenderingPanel(BasePanel):
             self.vtk_renderer.set_ray_sampling_rate(rate)
         
         self.sampling_rate_changed.emit(rate)
-    
-    # --- 파일 입출력 및 저장 메서드 ---
+
+    # ============================================================
+    # 파일 저장/로드
+    # ============================================================
 
     def save_current_rendering(self):
         if not self.vtk_renderer:
@@ -368,7 +261,6 @@ class RenderingPanel(BasePanel):
             QMessageBox.critical(self, "Error", "Failed to save rendering")
 
     def apply_clipping(self, axis, min_val, max_val):
-        """클리핑 적용"""
         if hasattr(self, 'vtk_renderer') and self.vtk_renderer:
             if hasattr(self.vtk_renderer.clipping_manager, 'get_current_volume'):
                 volume = self.vtk_renderer.clipping_manager.get_current_volume()
@@ -392,7 +284,6 @@ class RenderingPanel(BasePanel):
                         self.vtk_renderer.set_clipping_range(axis_index, min_pos, max_pos)
     
     def set_clipping_enabled(self, enabled):
-        """클리핑 활성화/비활성화"""
         if hasattr(self, 'vtk_renderer') and self.vtk_renderer:
             self.vtk_renderer.enable_clipping(enabled)
             if not enabled:
@@ -403,7 +294,6 @@ class RenderingPanel(BasePanel):
                 self.apply_clipping('z', 0.0, 1.0)
 
     def save_current_camera_to_file(self):
-        """현재 카메라 상태를 JSON 파일로 저장"""
         from PyQt6.QtWidgets import QFileDialog
         import json
         from datetime import datetime
@@ -447,7 +337,6 @@ class RenderingPanel(BasePanel):
                 QMessageBox.critical(self, "Error", f"Failed to save camera state:\n{str(e)}")
 
     def load_camera_from_file(self):
-        """JSON 파일에서 카메라 상태 로드"""
         from PyQt6.QtWidgets import QFileDialog
         import json
         
@@ -488,7 +377,6 @@ class RenderingPanel(BasePanel):
                 QMessageBox.critical(self, "Error", f"Failed to load camera state:\n{str(e)}")
 
     def get_camera_info(self):
-        """카메라 정보 반환"""
         if self.vtk_renderer and hasattr(self.vtk_renderer, 'renderer'):
             renderer = self.vtk_renderer.renderer
             if renderer:
@@ -504,7 +392,6 @@ class RenderingPanel(BasePanel):
         return None
     
     def set_camera_info(self, camera_info):
-        """카메라 정보 설정"""
         if (self.vtk_renderer and hasattr(self.vtk_renderer, 'renderer') and 
             self.vtk_renderer.renderer and camera_info):
             camera = self.vtk_renderer.renderer.GetActiveCamera()
