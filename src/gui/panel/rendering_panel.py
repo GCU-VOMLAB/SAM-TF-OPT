@@ -243,13 +243,15 @@ class RenderingPanel(BasePanel):
     # 파일 저장/로드
     # ============================================================
 
-    def save_current_rendering(self):
+    def save_current_rendering(self, return_filename=False):
         if not self.vtk_renderer:
             QMessageBox.critical(self, "Error", "VTK 렌더러가 초기화되지 않았습니다.")
             return
         
         use_square = self.save_square_radio.isChecked()
         filename = self.vtk_renderer.save_current_rendering(use_square_ratio=use_square)
+        if return_filename:
+            return filename
         
         if filename:
             import os

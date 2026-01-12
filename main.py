@@ -1,17 +1,42 @@
-"""
-메인 애플리케이션 실행 파일 (패널 매니저 버전) - import 경로 수정
-"""
-
 import sys
 import os
+from huggingface_hub import hf_hub_download
 os.environ['LIBGL_ALWAYS_SOFTWARE'] = '1'
 os.environ['MESA_GL_VERSION_OVERRIDE'] = '3.2'
 os.environ['VTK_USE_OSMESA'] = '1'
-import random
-import numpy as np
+
+
+def check_and_download_model():
+    """huggingface_hub를 사용하여 모델 다운로드 (인증 포함)"""
+    repo_id = "facebook/sam3"  # 저장소 이름
+    filename = "sam3.pt"        # 파일 이름
+    target_dir = os.path.join("src", "pt")
+    target_path = os.path.join(target_dir, filename)
+
+    hf_token = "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" 
+
+    if not os.path.exists(target_path):
+        print(f"🚀 모델 다운로드를 시작합니다...")
+        try:
+            downloaded_path = hf_hub_download(
+                repo_id=repo_id,
+                filename=filename,
+                token=hf_token,
+                local_dir=target_dir
+            )
+            print(f"✅ 다운로드 완료: {downloaded_path}")
+        except Exception as e:
+            print(f"❌ 다운로드 실패: {e}")
+            print("💡 팁: 토큰이 정확한지, 혹은 모델 페이지에서 접근 권한 동의를 했는지 확인하세요.")
+    else:
+        print(f"✅ 모델 파일 확인됨: {target_path}")
 
 def main():
     clear_python_cache()
+    
+    # ⭐ 추가: UI가 뜨기 전 모델 파일 확인 및 다운로드
+    check_and_download_model()
+    
     """메인 함수"""
     os.environ['TORCH_CUDA_ARCH_LIST'] = '8.6'
     # PyQt6 애플리케이션 생성
@@ -56,7 +81,6 @@ def clear_python_cache():
     import glob
     
     try:
-        # 현재 디렉토리와 하위 디렉토리의 __pycache__ 폴더 찾기
         cache_dirs = []
         for root, dirs, files in os.walk('.'):
             for dir_name in dirs:
@@ -64,22 +88,18 @@ def clear_python_cache():
                     cache_path = os.path.join(root, dir_name)
                     cache_dirs.append(cache_path)
         
-        # __pycache__ 폴더들 삭제
-        deleted_count = 0
         for cache_dir in cache_dirs:
             try:
                 shutil.rmtree(cache_dir)
-                deleted_count += 1
             except Exception as e:
-                print(f"  ❌ 삭제 실패: {cache_dir} - {e}")
+                pass
         
-        # .pyc 파일들도 개별적으로 찾아서 삭제
         pyc_files = glob.glob('**/*.pyc', recursive=True)
         for pyc_file in pyc_files:
             try:
                 os.remove(pyc_file)
             except Exception as e:
-                print(f"  ❌ .pyc 삭제 실패: {pyc_file} - {e}")
+                pass
         
     except Exception as e:
         print(f"❌ 캐시 정리 중 오류: {e}")

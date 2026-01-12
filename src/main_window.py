@@ -16,7 +16,7 @@ from src.gui.panel.file_panel import FilePanel
 from src.gui.panel.tf_panel import TransferFunctionPanel
 from src.gui.panel.rendering_panel import RenderingPanel
 from src.gui.panel.optimization_panel import OptimizationPanel
-
+from src.core.support_sam import SAMService
 
 class VolumeRenderingMainWindow(QMainWindow):
     """간결화된 메인 윈도우 - Standard 렌더링 및 SAM 최적화 지원"""
@@ -31,6 +31,12 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.volume_data = None
         self.voxel_spacing = (1.0, 1.0, 1.0)
         
+        self.sam_model = SAMService()
+        self.sam_model.loaded.connect(lambda: print("SAM loaded"))
+        self.sam_model.predicted.connect(self.on_mask)
+        self.sam_model.error.connect(self.on_sam_error)
+        self.sam_model.load_async()
+
         self.init_ui()
         self.create_panels()
         self.connect_signals()
@@ -109,6 +115,7 @@ class VolumeRenderingMainWindow(QMainWindow):
         # Optimization Panel 시그널
         self.optimization_panel.set_mode_changed.connect(self.on_set_mode_changed)
         self.optimization_panel.point_type_changed.connect(self.on_point_type_changed)
+        self.optimization_panel.check_sam.connect(self.on_check_sam)
         
         # 렌더러의 2D 피킹 시그널 연결
         if hasattr(self.rendering_panel.vtk_renderer, 'point_2d_picked'):
@@ -147,6 +154,48 @@ class VolumeRenderingMainWindow(QMainWindow):
         
         # VTK 오버레이에 점 추가 (VTK 좌표 그대로)
         self.rendering_panel.add_point_2d(vtk_x, vtk_y, p_type)
+
+    def on_check_sam(self):
+        """SAM Check 버튼 클릭 시 실행"""
+
+        points_data = self.optimization_panel.picked_points
+        if not points_data:
+            QMessageBox.warning(self, "Warning", "선택된 포인트가 없습니다. Set Mode에서 포인트를 먼저 찍어주세요.")
+            return
+
+        self.statusBar().showMessage("Capturing Scene & Running SAM... Please wait.")
+        QApplication.processEvents()  # UI 갱신
+
+        # 1. 현재 화면 캡처
+        image_path = self.rendering_panel.save_current_rendering(return_filename=True)
+        if not image_path:
+            self.statusBar().showMessage("Error: Failed to capture screenshot.")
+            return
+
+        # 2. 이미지 높이 구하기 (좌표 변환용)
+        # 이미지 파일에서 읽거나 렌더러에서 가져옴
+        from PIL import Image
+        pil_img = Image.open(image_path)
+        img_width, img_height = pil_img.size
+
+        print(f"Captured Image Size: {img_width} x {img_height}")
+
+        
+
+    # --- SAM 관련 핸들러들 ---
+    def on_mask(self, mask):
+        if mask is None:
+            print("No mask")
+            return
+        print("Got mask:", mask.shape)
+
+    def on_sam_error(self, msg):
+        print("SAM error:", msg)
+
+    def closeEvent(self, e):
+        self.sam.shutdown()
+        super().closeEvent(e)
+
 
     # --- 볼륨 핸들러들 ---
     def on_volume_loaded(self, volume_data):
