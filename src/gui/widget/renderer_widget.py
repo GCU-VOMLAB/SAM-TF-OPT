@@ -185,8 +185,7 @@ class VTKVolumeRenderer(QWidget):
         """VTK 좌표계로 포인트 추가 (좌하단 기준)"""
         self.point_overlay.add_point(vtk_x, vtk_y, point_type)
         self.vtk_widget.GetRenderWindow().Render()
-        print(f"[VTK Overlay] Point added at ({vtk_x}, {vtk_y}) type={point_type}")
-    
+
     def clear_overlay_points(self):
         """오버레이 포인트 모두 제거"""
         self.point_overlay.clear_points()
@@ -234,16 +233,11 @@ class VTKVolumeRenderer(QWidget):
         """마우스 클릭 시 좌표 추출 - VTK 네이티브 좌표 사용"""
         if not self.picking_enabled:
             return
-        
-        # ✅ VTK interactor에서 직접 디스플레이 좌표 가져오기
-        # 이 좌표는 VTK 렌더 윈도우 기준 (좌하단이 원점)
         click_pos = self.interactor.GetEventPosition()
         vtk_x, vtk_y = click_pos[0], click_pos[1]
         
         # 시그널 발생 (VTK 좌표 그대로)
         self.point_2d_picked.emit(vtk_x, vtk_y)
-        
-        print(f"[PICK] VTK display coords: ({vtk_x}, {vtk_y})")
 
     # ============================================================
     # 기존 메서드들

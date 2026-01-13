@@ -157,11 +157,13 @@ class RenderingPanel(BasePanel):
             if not visible:
                 self.vtk_renderer.clear_overlay_points()
             self.vtk_renderer.set_overlay_visible(visible)
+            self.vtk_renderer.vtk_widget.GetRenderWindow().Render()
 
     def clear_overlay(self):
         """오버레이 클리어"""
         if self.vtk_renderer:
             self.vtk_renderer.clear_overlay_points()
+            self.vtk_renderer.vtk_widget.GetRenderWindow().Render()
 
     # ============================================================
     # 데이터 및 렌더링 설정
@@ -247,9 +249,11 @@ class RenderingPanel(BasePanel):
         if not self.vtk_renderer:
             QMessageBox.critical(self, "Error", "VTK 렌더러가 초기화되지 않았습니다.")
             return
-        
+        self.set_overlay_visible(False)
         use_square = self.save_square_radio.isChecked()
         filename = self.vtk_renderer.save_current_rendering(use_square_ratio=use_square)
+
+        self.set_overlay_visible(True)
         if return_filename:
             return filename
         

@@ -52,10 +52,15 @@ class OptimizationPanel(BasePanel):
         
         # 공통 버튼 스타일 (높이 34px로 통일)
         base_btn_style = "QPushButton { height: 34px; font-weight: bold; padding: 0 10px; }"
+
         toggle_btn_style = base_btn_style + """
-            QPushButton:checked#set_btn { background-color: #555; color: white; }
+            QPushButton:checked#set_btn { 
+                background-color: #2ecc71; 
+                color: white; 
+                border: 1px solid #27ae60;
+            }
             QPushButton:checked#pos_btn { background-color: #2196F3; color: white; }
-            QPushButton:checked#neg_btn { background-color: #FF9800; color: white; }
+            QPushButton:checked#neg_btn { background-color: #FF5252; color: white; }
         """
 
         # --- 3. Mode & Type Selection (RenderingPanel의 Zoom Control 행과 대응) ---
@@ -80,6 +85,9 @@ class OptimizationPanel(BasePanel):
         self.neg_btn.setCheckable(True)
         self.neg_btn.setEnabled(False)
         self.neg_btn.setStyleSheet(toggle_btn_style)
+
+        self.pos_btn.setVisible(False)  # 임시로 숨김
+        self.neg_btn.setVisible(False)  # 임시로 숨김
         
         self.check_btn = QPushButton("🔍 Check")
         self.check_btn.setStyleSheet(base_btn_style)
@@ -135,12 +143,6 @@ class OptimizationPanel(BasePanel):
             
         self.content_layout.addWidget(save_group)
 
-        initial_image_path = "./resources/Rendered_Image/render_20260111_203805_current.png" # 원하는 경로
-        if os.path.exists(initial_image_path):
-            # 약간의 지연(0.1초)을 주어 레이아웃 크기가 잡힌 후 이미지를 그리게 함
-            from PyQt6.QtCore import QTimer
-            QTimer.singleShot(100, lambda: self.set_image_by_path(initial_image_path))
-
         # 1. 모드 및 포인트 타입 버튼 연결
         self.set_btn.toggled.connect(self.on_set_mode_toggled)
         self.pos_btn.clicked.connect(lambda: self.change_point_type("positive"))
@@ -171,11 +173,13 @@ class OptimizationPanel(BasePanel):
     # --- 핸들러 및 기능 ---
 
     def on_set_mode_toggled(self, checked):
-        self.set_btn.setText("STOP Set Mode" if checked else "Enable Set Mode")
+        self.set_btn.setText("Set Mode: ON" if checked else "Enable Set Mode")
+
+        self.pos_btn.setVisible(checked)
+        self.neg_btn.setVisible(checked)
         self.pos_btn.setEnabled(checked)
         self.neg_btn.setEnabled(checked)
-        
-        # 시그널만 보냄 (실제 초기화는 MainWindow가 수행)
+
         self.set_mode_changed.emit(checked)
 
     def change_point_type(self, p_type):
@@ -201,17 +205,15 @@ class OptimizationPanel(BasePanel):
             self.emit_status("Points cleared.")
 
     def save_points(self):
-        """포인트 저장: points_YYYYMMDD_HHMMSS.json 형식"""
+        """포인트 저장"""
         if not self.picked_points:
             QMessageBox.warning(self, "Warning", "저장할 포인트가 없습니다.")
             return
 
-        # 경로 및 파일명 생성
         default_path = "./resources/Points"
         if not os.path.exists(default_path):
-            os.makedirs(default_path)
+            os.makedirs(default_path, exist_ok=True)
             
-        # 현재 시간 기반 파일명 생성
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         default_file = os.path.join(default_path, f"points_{timestamp}.json")
 
@@ -222,14 +224,20 @@ class OptimizationPanel(BasePanel):
         if file_path:
             try:
                 with open(file_path, 'w') as f:
-                    json.dump(list(set(self.picked_points)), f, indent=4)
+                    # [수정] set() 제거 - 딕셔너리 리스트는 set으로 중복 제거 불가능 (TypeError 발생 원인)
+                    # 만약 중복 제거가 필요하다면 별도 로직이 필요하지만, 보통 순서가 중요하므로 그대로 저장
+                    json.dump(self.picked_points, f, indent=4)
                 self.emit_status(f"Saved: {os.path.basename(file_path)}")
+                QMessageBox.information(self, "Success", f"포인트가 저장되었습니다.\n개수: {len(self.picked_points)}")
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"저장 실패: {e}")
 
     def load_points(self):
         """포인트 로드"""
         default_path = "./resources/Points"
+        if not os.path.exists(default_path):
+            os.makedirs(default_path, exist_ok=True)
+
         file_path, _ = QFileDialog.getOpenFileName(
             self, "Load Points", default_path, "JSON Files (*.json);;All Files (*)"
         )
@@ -237,9 +245,15 @@ class OptimizationPanel(BasePanel):
         if file_path:
             try:
                 with open(file_path, 'r') as f:
-                    self.picked_points = json.load(f)
-                self.points_updated.emit(self.picked_points)
-                self.emit_status(f"Loaded {len(self.picked_points)} points.")
+                    data = json.load(f)
+                    
+                if isinstance(data, list):
+                    self.picked_points = data
+                    self.points_updated.emit(self.picked_points) # 메인 윈도우에 전달하여 화면 갱신
+                    self.emit_status(f"Loaded {len(self.picked_points)} points.")
+                    QMessageBox.information(self, "Success", f"포인트 로드 완료.\n개수: {len(self.picked_points)}")
+                else:
+                    QMessageBox.warning(self, "Error", "올바르지 않은 파일 형식입니다.")
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"로드 실패: {e}")
 

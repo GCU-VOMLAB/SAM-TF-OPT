@@ -1,11 +1,16 @@
 import sys
 import os
-from huggingface_hub import hf_hub_download
+
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["JOBLIB_START_METHOD"] = "forkserver" # 선택사항
+
+# 기존 VTK 설정
 os.environ['LIBGL_ALWAYS_SOFTWARE'] = '1'
 os.environ['MESA_GL_VERSION_OVERRIDE'] = '3.2'
 os.environ['VTK_USE_OSMESA'] = '1'
 
-
+from huggingface_hub import hf_hub_download
 def check_and_download_model():
     """huggingface_hub를 사용하여 모델 다운로드 (인증 포함)"""
     repo_id = "facebook/sam3"  # 저장소 이름
@@ -35,7 +40,7 @@ def main():
     clear_python_cache()
     
     # ⭐ 추가: UI가 뜨기 전 모델 파일 확인 및 다운로드
-    check_and_download_model()
+    # check_and_download_model()
     
     """메인 함수"""
     os.environ['TORCH_CUDA_ARCH_LIST'] = '8.6'

@@ -118,6 +118,7 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.optimization_panel.set_mode_changed.connect(self.on_set_mode_changed)
         self.optimization_panel.point_type_changed.connect(self.on_point_type_changed)
         self.optimization_panel.check_sam.connect(self.on_check_sam)
+        self.optimization_panel.points_updated.connect(self.on_points_updated)
         
         # 렌더러의 2D 피킹 시그널 연결
         if hasattr(self.rendering_panel.vtk_renderer, 'point_2d_picked'):
@@ -151,11 +152,16 @@ class VolumeRenderingMainWindow(QMainWindow):
         """점이 찍혔을 때 - VTK 좌표 그대로 사용"""
         p_type = self.optimization_panel.current_point_type
         
-        # 데이터 저장 (VTK 좌표)
-        self.optimization_panel.picked_points.append({'pos': (vtk_x, vtk_y), 'type': p_type})
+        # 1. Optimization 패널의 데이터에 추가
+        # (중복 방지 등은 패널 내부 로직이나 여기서 처리 가능)
+        new_point = {'pos': (vtk_x, vtk_y), 'type': p_type}
+        self.optimization_panel.picked_points.append(new_point)
         
-        # VTK 오버레이에 점 추가 (VTK 좌표 그대로)
+        # 2. VTK 렌더러에 시각적 오버레이 추가
         self.rendering_panel.add_point_2d(vtk_x, vtk_y, p_type)
+        
+        # 로그 출력
+        print(f"Point Added: {vtk_x}, {vtk_y} ({p_type})")
 
     def on_check_sam(self):
         """SAM Check 버튼 클릭 시 실행"""
@@ -180,11 +186,6 @@ class VolumeRenderingMainWindow(QMainWindow):
         pil_img = Image.open(image_path)
         img_width, img_height = pil_img.size
 
-        print(f"Captured Image Size: {img_width} x {img_height}")
-
-        # 4. 데이터 파싱 및 좌표 변환
-        # points_data 구조: [{'pos': (179, 292), 'type': 'positive'}, ...]
-        
         input_points = []
         input_labels = []
 
@@ -209,10 +210,34 @@ class VolumeRenderingMainWindow(QMainWindow):
             label = 1 if p_type == 'positive' else 0
             input_labels.append(label)
 
-        print(f"SAM Input Points: {input_points}")
-        print(f"SAM Input Labels: {input_labels}")
-
         self.sam_model.predict_async(image_path, input_points, input_labels)
+
+    def on_points_updated(self, points_list):
+        """
+        [핵심] OptimizationPanel에서 Load 또는 Clear가 발생했을 때 호출됨.
+        points_list 구조: [{'pos': (x, y), 'type': 'positive'}, ...]
+        """
+        if not self.rendering_panel.vtk_renderer:
+            return
+
+        # 1. VTK 화면의 기존 점들 모두 제거
+        self.rendering_panel.clear_overlay()
+
+        # 2. 리스트에 있는 점들을 다시 VTK에 그림
+        for pt in points_list:
+            # json 로드 시 리스트로 들어올 수 있으므로 튜플로 변환 등 안전처리
+            pos = pt['pos']
+            p_type = pt['type']
+            x, y = pos[0], pos[1]
+            
+            # RenderingPanel의 메서드를 통해 오버레이 추가
+            self.rendering_panel.add_point_2d(x, y, p_type)
+        
+        # 3. 화면 갱신 (RenderingPanel 내부에서 add_point_2d 시 Render를 호출하도록 수정했지만, 한번 더 확실히)
+        if hasattr(self.rendering_panel.vtk_renderer, 'vtk_widget'):
+            self.rendering_panel.vtk_renderer.vtk_widget.GetRenderWindow().Render()
+            
+        print(f"🔄 View Updated: {len(points_list)} points loaded/cleared.")
 
     # --- SAM 관련 핸들러들 ---
     def on_mask(self, mask):
@@ -220,14 +245,7 @@ class VolumeRenderingMainWindow(QMainWindow):
             self.statusBar().showMessage("SAM Result: No mask generated.")
             print("No mask result.")
             return
-
-        print(f"SAM Result Mask Shape: {mask.shape}")
         
-        # ---------------------------------------------------------
-        # 1. 마스크 저장 로직 (resources/masks 폴더)
-        # ---------------------------------------------------------
-
-
         # 폴더가 없으면 생성
         save_dir = "./resources/masks"
         os.makedirs(save_dir, exist_ok=True)
@@ -244,8 +262,7 @@ class VolumeRenderingMainWindow(QMainWindow):
             
             # 이미지로 저장
             Image.fromarray(mask_uint8).save(file_path)
-            
-            print(f"✅ Mask saved successfully at: {file_path}")
+
             self.statusBar().showMessage(f"Mask saved: {file_name}")
             
             # [중요] 경로가 필요하다면 여기서 멤버 변수에 저장하거나 다른 함수로 전달
