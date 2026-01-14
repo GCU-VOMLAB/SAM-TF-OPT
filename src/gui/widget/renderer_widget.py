@@ -142,7 +142,7 @@ class VTKVolumeRenderer(QWidget):
         self.point_overlay = VTKPointOverlay(self.renderer)
 
         # 렌더링 데이터
-        self.volume_data = None
+        self.volume_data = None # Wx. H x D numpy array
         self.voxel_spacing = (1.0, 1.0, 1.0)
 
         self.class_transfer_functions = {}
@@ -264,6 +264,7 @@ class VTKVolumeRenderer(QWidget):
             self.save_camera_state()
         
         self.volume_data = volume_data
+        print(self.volume_data.shape)
         
         if volume_data is not None: 
             self.clear_all_volumes()
@@ -495,3 +496,54 @@ class VTKVolumeRenderer(QWidget):
 
     def save_current_rendering(self, use_square_ratio=False): return self.screenshot_manager.save_current_rendering(use_square_ratio)
     def export_screenshot(self, filename, resolution=(1920, 1080)): return self.screenshot_manager.export_screenshot(filename, resolution)
+
+    def get_world_position_from_display(self, x, y):
+        """[Tracking] 화면 클릭(2D) -> 3D World 좌표 반환"""
+        picker = vtk.vtkCellPicker()
+        picker.SetTolerance(0.005)
+        if picker.Pick(x, y, 0, self.renderer):
+            return picker.GetPickPosition()
+        return None
+
+    def project_world_to_display(self, world_pos):
+        """[Tracking] 3D World 좌표 -> 현재 뷰의 2D 화면 좌표 변환"""
+        coordinate = vtk.vtkCoordinate()
+        coordinate.SetCoordinateSystemToWorld()
+        coordinate.SetValue(world_pos)
+        display_coord = coordinate.GetComputedDisplayValue(self.renderer)
+        return display_coord # (x, y)
+
+    def get_depth_map_array(self):
+        """[Optimizer] 현재 뷰의 Depth Map (Z-Buffer) 추출 (0.0=Near, 1.0=Far)"""
+        width, height = self.vtk_widget.GetRenderWindow().GetSize()
+        
+        window_to_image = vtk.vtkWindowToImageFilter()
+        window_to_image.SetInput(self.vtk_widget.GetRenderWindow())
+        window_to_image.SetInputBufferTypeToZBuffer()
+        window_to_image.ReadFrontBufferOff()
+        window_to_image.Update()
+        
+        vtk_image = window_to_image.GetOutput()
+        depth_data = vtkmodules.util.numpy_support.vtk_to_numpy(vtk_image.GetPointData().GetScalars())
+        depth_data = depth_data.reshape(height, width)
+        return np.flipud(depth_data) # Y축 반전
+
+    def get_camera_matrices(self):
+        """[Space Carving] 3D 투영을 위한 View, Projection 행렬 반환"""
+        cam = self.renderer.GetActiveCamera()
+        
+        # 1. View Matrix
+        view_matrix = cam.GetModelViewTransformMatrix()
+        # 2. Projection Matrix (Aspect Ratio 등 포함)
+        aspect = self.renderer.GetTiledAspectRatio()
+        proj_matrix = cam.GetProjectionTransformMatrix(aspect, -1, 1)
+        
+        # 4x4 행렬을 numpy array로 변환
+        v_mat = np.zeros((4, 4))
+        p_mat = np.zeros((4, 4))
+        for i in range(4):
+            for j in range(4):
+                v_mat[i, j] = view_matrix.GetElement(i, j)
+                p_mat[i, j] = proj_matrix.GetElement(i, j)
+                
+        return v_mat, p_mat

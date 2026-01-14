@@ -553,3 +553,13 @@ class TransferFunctionWidget(QWidget):
             self.update()
             self.tf_changed.emit()
             print(f"🎨 클래스 {array_index} 색상 적용: RGB({color[0]:.1f}, {color[1]:.1f}, {color[2]:.1f})")
+
+    def get_opacity_lut(self):
+        """현재 TF의 Opacity Lookup Table (256 크기) 반환"""
+        lut = np.zeros(256, dtype=np.float32)
+        for i in range(256):
+            intensity = i / 255.0
+            alpha = self.interpolate_alpha(intensity)
+            lut[i] = alpha
+        
+        return lut

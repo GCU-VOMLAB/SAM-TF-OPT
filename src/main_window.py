@@ -19,6 +19,7 @@ from src.gui.panel.tf_panel import TransferFunctionPanel
 from src.gui.panel.rendering_panel import RenderingPanel
 from src.gui.panel.optimization_panel import OptimizationPanel
 from src.core.support_sam import SAMService
+from src.core.feature_analyzer import FeatureAnalyzer
 
 class VolumeRenderingMainWindow(QMainWindow):
     """간결화된 메인 윈도우 - Standard 렌더링 및 SAM 최적화 지원"""
@@ -26,9 +27,9 @@ class VolumeRenderingMainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Volume Rendering & Optimization Tool")
-        self.setGeometry(100, 100, 1600, 900)
-        self.setMinimumSize(1600, 900)
-        self.setMaximumSize(1600, 900)
+        self.setGeometry(100, 100, 1800, 900)
+        self.setMinimumSize(1800, 900)
+        self.setMaximumSize(1800, 900)
         
         self.volume_data = None
         self.voxel_spacing = (1.0, 1.0, 1.0)
@@ -56,7 +57,7 @@ class VolumeRenderingMainWindow(QMainWindow):
 
         # 1. 왼쪽 패널
         left_container = QWidget()
-        left_container.setFixedWidth(450)
+        left_container.setFixedWidth(600)
         left_container.setStyleSheet("background-color: #2d2d2d;")
         
         scroll_area = QScrollArea()
@@ -271,12 +272,76 @@ class VolumeRenderingMainWindow(QMainWindow):
         except Exception as e:
             print(f"❌ Failed to save mask: {e}")
             self.statusBar().showMessage("Error saving mask file.")
-
         # ---------------------------------------------------------
         # 2. UI 시각화 (기존 로직)
         # ---------------------------------------------------------
         if hasattr(self.optimization_panel, 'set_image_by_path'):
             self.optimization_panel.set_image_by_path(self.current_mask_path)
+
+        try:
+            # 1. 좌표계 보정 (Screen Scaling)
+            h, w = mask.shape
+            sw, sh = self.rendering_panel.vtk_renderer.vtk_widget.GetRenderWindow().GetSize()
+            sx, sy = sw/w, sh/h
+
+            # 2. 마스크 영역 샘플링
+            y_idx, x_idx = np.where(mask > 0)
+            stride = 5 # 성능을 위해 샘플링
+            coords = np.column_stack((x_idx[::stride]*sx, (h - y_idx[::stride])*sy))
+
+            # 3. Feature Analysis 실행
+            analyzer = FeatureAnalyzer(
+                self.rendering_panel.vtk_renderer.renderer,
+                self.volume_data, self.voxel_spacing,
+                volume_actor=self.rendering_panel.vtk_renderer.standard_volume
+            )
+            
+            # 현재 TF의 Opacity LUT 획득
+            tf_lut = self.tf_panel.tf_widget.get_opacity_lut() 
+            
+            # ROI Voxel Profile 획득
+            results= analyzer.analyze_roi_profile(coords, tf_lut, peeling_depth=1, sample_mode="interval")
+            # - 'profiles': (N, M) 2D Array of intensity profiles (Zero-padded)
+            # - 'target_indices': (N,) Indices of the target point in each profile
+            # - 'picked_points': List of (x, y, z) world coordinates
+            # - 'picked_intensities': List of intensity values at picked points
+            # - 'target_range': (min, max) intensity range of targets
+
+            #TODO: 아마도 post-processing이 필요할 수도 있음
+            #지금도 이빨같은거 하면 다른 영역이 선택되기도 함
+            if len(results.get('picked_intensities', [])) > 0:
+                # 시각적 확인을 위해 3D 마커 표시
+                self.rendering_panel.clear_3d_markers()
+                # #                     
+                # for p in world_points[::10]:  # 너무 많으면 렌더링 느려지므로 샘플링 // 전체 확인용 
+                #     self.rendering_panel.add_point_3d(p, "positive")
+
+                # 가운데 점 하나만 디버깅용 
+                from src.gui.dialogs.verification_dialog import PointVerificationDialog
+                indx = len(results.get('picked_points', []))//2
+                print(f"해당 지점 3D 좌표: {results['picked_points'][indx]}, Intensity: {results['picked_intensities'][indx]:.1f}, Depth: {results['picked_depths'][indx]:.1f}")
+            
+                self.rendering_panel.add_point_3d(results['picked_points'][indx], "positive")
+                PointVerificationDialog(self.volume_data, results['picked_points'][indx], self.voxel_spacing, parent=self).exec()
+
+                # 4. 통계 기반 최적화 준비
+                target_val = np.median(results['picked_intensities'])
+                min_v = min(results['picked_intensities'])
+                max_v = max(results['picked_intensities'])
+                print(f"mean intensity value in ROI: {np.mean(results['picked_intensities']):.1f}")
+                print(f"📊 ROI Feature: Median Value={target_val:.1f}, Count={len(results['picked_intensities'])}")
+
+                analyzer_results = {
+                    'profiles': results['profiles'],
+                    'target_indices': results['target_indices'],
+                    'target_range': (min_v, max_v),
+                    "current_tf_nodes": self.tf_panel.tf_widget.get_nodes(),
+                }
+                self.optimization_panel.set_analyzer_result(analyzer_results)
+
+
+        except Exception as e:
+            print(f"Feature Analysis Error: {e}")
 
     def on_sam_error(self, msg):
         print("SAM error:", msg)

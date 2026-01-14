@@ -1,17 +1,13 @@
-"""
-SAM 결과 이미지 표시 및 최적화 컨트롤 패널
-RenderingPanel과 동일한 레이아웃 구조 적용
-"""
-
 import json
 import os
+import numpy as np
 from datetime import datetime
 from PyQt6.QtWidgets import (QHBoxLayout, QLabel, QPushButton, 
-                           QSlider, QButtonGroup, QFileDialog, QSizePolicy, QMessageBox)
+                           QSlider, QButtonGroup, QFileDialog, QSizePolicy, QMessageBox, QDoubleSpinBox)
 from PyQt6.QtCore import pyqtSignal, Qt
 from PyQt6.QtGui import QPixmap, QImage
 from src.gui.panel.base_panel import BasePanel
-
+from src.core.tf_optimizer import TFOptimizer
 
 class OptimizationPanel(BasePanel):
     """SAM 결과 이미지 표시 및 최적화 컨트롤 패널"""
@@ -19,9 +15,15 @@ class OptimizationPanel(BasePanel):
     # 시그널 정의
     set_mode_changed = pyqtSignal(bool)
     point_type_changed = pyqtSignal(str)
-    run_optimization = pyqtSignal(float)
+    
+    # [수정] 최적화 실행 시그널은 내부에서 처리하므로 외부 전달용 시그널은 선택적
+    # run_optimization = pyqtSignal(float) 
+    
     check_sam = pyqtSignal()
     points_updated = pyqtSignal(list)
+    
+    # [NEW] TF 변경 요청 시그널 (MainWindow -> TFPanel로 전달)
+    tf_update_requested = pyqtSignal(list)
 
     def __init__(self):
         self.is_set_mode = False
@@ -32,10 +34,9 @@ class OptimizationPanel(BasePanel):
 
     def setup_content(self):
         """RenderingPanel과 완벽하게 대칭을 이루도록 레이아웃 조정"""
-        # 0. 메인 컨텐츠 레이아웃 간격 통일
         self.content_layout.setContentsMargins(0, 0, 0, 0)
 
-        # 1. 헤더 영역 (RenderingPanel과 동일)
+        # 1. 헤더 영역
         header_layout = QHBoxLayout()
         self.title_label = QLabel("🎯 SAM & Optimization")
         self.title_label.setStyleSheet("font-size: 18px; font-weight: bold; padding: 10px;")
@@ -43,16 +44,15 @@ class OptimizationPanel(BasePanel):
         header_layout.addStretch()
         self.content_layout.addLayout(header_layout)
         
-        # 2. SAM Canvas (RenderingPanel의 render_container와 동일 스타일)
+        # 2. SAM Canvas
         self.image_display = QLabel("No Image Loaded")
         self.image_display.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.image_display.setStyleSheet("background-color: #000000; border: 1px solid #444; border-radius: 4px;")
         self.image_display.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.content_layout.addWidget(self.image_display, stretch=1)
         
-        # 공통 버튼 스타일 (높이 34px로 통일)
+        # 스타일 정의
         base_btn_style = "QPushButton { height: 34px; font-weight: bold; padding: 0 10px; }"
-
         toggle_btn_style = base_btn_style + """
             QPushButton:checked#set_btn { 
                 background-color: #2ecc71; 
@@ -63,7 +63,7 @@ class OptimizationPanel(BasePanel):
             QPushButton:checked#neg_btn { background-color: #FF5252; color: white; }
         """
 
-        # --- 3. Mode & Type Selection (RenderingPanel의 Zoom Control 행과 대응) ---
+        # 3. Mode & Type Selection
         point_group, point_layout = self.create_group_box("", "horizontal")
         point_layout.setContentsMargins(10, 5, 10, 5)
         point_layout.setSpacing(5)
@@ -86,100 +86,139 @@ class OptimizationPanel(BasePanel):
         self.neg_btn.setEnabled(False)
         self.neg_btn.setStyleSheet(toggle_btn_style)
 
-        self.pos_btn.setVisible(False)  # 임시로 숨김
-        self.neg_btn.setVisible(False)  # 임시로 숨김
+        self.pos_btn.setVisible(False)
+        self.neg_btn.setVisible(False)
         
-        self.check_btn = QPushButton("🔍 Check")
-        self.check_btn.setStyleSheet(base_btn_style)
+        self.save_btn = QPushButton("💾 Save Pts")
+        self.load_btn = QPushButton("📥 Load Pts")
+        self.save_btn.setStyleSheet(base_btn_style)
+        self.load_btn.setStyleSheet(base_btn_style)
 
         self.type_group = QButtonGroup(self)
         self.type_group.addButton(self.pos_btn)
         self.type_group.addButton(self.neg_btn)
 
-        for btn in [self.set_btn, self.pos_btn, self.neg_btn, self.check_btn]:
+        for btn in [self.set_btn, self.pos_btn, self.neg_btn, self.save_btn, self.load_btn]:
             btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             point_layout.addWidget(btn)
             
         self.content_layout.addWidget(point_group)
         
-        # --- 4. Optimization Slider (RenderingPanel의 Sampling Rate 행과 대응) ---
+        # 4. Optimization Settings
         opt_group, opt_layout = self.create_group_box("", "horizontal")
         opt_layout.setContentsMargins(10, 0, 10, 0)
-        opt_layout.setSpacing(10)
+        opt_layout.setSpacing(15)
         
-        opt_layout.addWidget(QLabel("🔬 Threshold:"))
-        
+        # Maxiter Slider
+        opt_layout.addWidget(QLabel(" Maxiter:"))
         self.thresh_slider = QSlider(Qt.Orientation.Horizontal)
-        self.thresh_slider.setRange(0, 1000)
-        self.thresh_slider.setValue(500)
+        self.thresh_slider.setRange(10, 200) # 범위 현실화 (10~200회)
+        self.thresh_slider.setValue(50)
+        self.thresh_slider.setTickInterval(10)
         opt_layout.addWidget(self.thresh_slider, stretch=1) 
         
-        self.thresh_label = QLabel("0.50x")
-        self.thresh_label.setFixedWidth(45)
+        self.thresh_label = QLabel("50")
+        self.thresh_label.setFixedWidth(30)
         self.thresh_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         opt_layout.addWidget(self.thresh_label)
-        
-        # RUN 버튼을 슬라이더 행 끝에 배치하여 RenderingPanel과 균형을 맞춤
-        self.run_btn = QPushButton("🚀 RUN")
-        self.run_btn.setFixedWidth(90)
-        self.run_btn.setStyleSheet("QPushButton { height: 25px; background-color: #2E7D32; color: white; font-weight: bold; border-radius: 4px; }")
-        opt_layout.addWidget(self.run_btn)
+
+        # FTOL SpinBox
+        opt_layout.addWidget(QLabel(" Tolerance:"))
+        self.spin_ftol = QDoubleSpinBox()
+        self.spin_ftol.setRange(1e-9, 1.0)
+        self.spin_ftol.setDecimals(5)
+        self.spin_ftol.setSingleStep(0.0001)
+        self.spin_ftol.setValue(0.001)
+        self.spin_ftol.setToolTip("Function Tolerance (종료 기준)")
+        self.spin_ftol.setFixedWidth(100)
+        opt_layout.addWidget(self.spin_ftol)
         
         self.content_layout.addWidget(opt_group)
         
-        # --- 5. Data Management (RenderingPanel의 Save & Camera 행과 대응) ---
+        # 5. Action Buttons
         save_group, save_layout = self.create_group_box("", "horizontal")
         save_layout.setContentsMargins(10, 5, 10, 5)
         save_layout.setSpacing(8)
         
-        self.save_btn = QPushButton("💾 Save Pts")
-        self.load_btn = QPushButton("📥 Load Pts")
-        self.clear_btn = QPushButton("🗑 Clear")
+        self.check_btn = QPushButton("🔍 Check SAM")
+        self.check_btn.setStyleSheet(base_btn_style)
         
-        for btn in [self.save_btn, self.load_btn, self.clear_btn]:
-            btn.setStyleSheet(base_btn_style)
+        self.run_btn = QPushButton("🚀 Run Optimization")
+        self.run_btn.setStyleSheet("QPushButton {background-color: #2E7D32; color: white; font-weight: bold; border-radius: 4px; height: 34px; padding: 0 10px; }")
+
+        for btn in [self.check_btn, self.run_btn]:
             btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             save_layout.addWidget(btn)
             
         self.content_layout.addWidget(save_group)
 
-        # 1. 모드 및 포인트 타입 버튼 연결
+        # 시그널 연결
         self.set_btn.toggled.connect(self.on_set_mode_toggled)
         self.pos_btn.clicked.connect(lambda: self.change_point_type("positive"))
         self.neg_btn.clicked.connect(lambda: self.change_point_type("negative"))
-        self.run_btn.clicked.connect(self.on_run_clicked)
+        self.run_btn.clicked.connect(self.on_run_optimization_clicked) # [수정] 핸들러 변경
         self.thresh_slider.valueChanged.connect(self.on_thresh_changed)
 
-        # 2. 데이터 관리 버튼 연결 (Save, Load, Clear)
         self.save_btn.clicked.connect(self.save_points)
         self.load_btn.clicked.connect(self.load_points)
-        self.clear_btn.clicked.connect(self.clear_points)
-        
-        # 3. Check 버튼 연결 (필요 시 시그널 발생)
         self.check_btn.clicked.connect(lambda: self.check_sam.emit())
 
-    def set_image_by_path(self, file_path):
-        """파일 경로를 받아 이미지를 로드하고 표시"""
-        if os.path.exists(file_path):
-            # 1. 경로로부터 QImage 생성
-            qimage = QImage(file_path)
-            if not qimage.isNull():
-                # 2. 기존에 만들어둔 update_image 재활용
-                self.update_image(qimage)
-            else:
-                self.image_display.setText("Invalid Image File")
-        else:
-            self.image_display.setText("File Not Found")
-    # --- 핸들러 및 기능 ---
+    # --- 최적화 실행 로직 ---
+    def on_run_optimization_clicked(self):
+        """
+        [핵심] 최적화 버튼 클릭 시 실행되는 함수
+        1. SAM 마스크를 기반으로 Feature Analysis 수행
+        2. Visibility Optimizer 실행
+        3. 결과 TF 적용
+        """
+        if not hasattr(self, 'last_analyzer_result') or self.last_analyzer_result is None:
+            QMessageBox.warning(self, "Warning", "먼저 SAM을 실행하여 마스크를 생성해주세요 (Check SAM).")
+            return
 
+        try:
+            self.emit_status("Running Optimization... Please wait.")
+            
+            # 1. 현재 TF 노드 가져오기
+            current_nodes = self.last_analyzer_result.get('current_tf_nodes', [])
+            
+            # 2. 최적화 파라미터 가져오기 (UI)
+            maxiter = self.thresh_slider.value()
+            ftol = self.spin_ftol.value()
+            
+            # 3. Optimizer 초기화 및 실행
+            optimizer = TFOptimizer(self.last_analyzer_result, current_nodes)
+            
+            # (옵션으로 maxiter 등을 전달할 수 있게 Optimizer 수정 가능)
+            new_nodes = optimizer.optimize(ftol=ftol, maxiter=maxiter) 
+            
+            # 4. 결과 적용
+            if new_nodes:
+                self.tf_update_requested.emit(new_nodes) # Main Window -> TF Panel 업데이트
+                QMessageBox.information(self, "Success", "TF Optimization Completed!")
+                self.emit_status("Optimization Completed.")
+            else:
+                self.emit_status("Optimization Failed.")
+
+        except Exception as e:
+            print(f"Optimization Error: {e}")
+            import traceback
+            traceback.print_exc()
+            QMessageBox.critical(self, "Error", f"Optimization failed: {e}")
+
+    # --- 데이터 수신 (MainWindow에서 호출) ---
+    def set_analyzer_result(self, result):
+        """MainWindow에서 SAM 실행 후 분석된 데이터를 저장"""
+        self.last_analyzer_result = result
+        self.run_btn.setEnabled(True)
+        print("✅ Analysis data received in OptimizationPanel.")
+
+    # --- 기존 UI 핸들러들 ---
     def on_set_mode_toggled(self, checked):
         self.set_btn.setText("Set Mode: ON" if checked else "Enable Set Mode")
-
         self.pos_btn.setVisible(checked)
         self.neg_btn.setVisible(checked)
         self.pos_btn.setEnabled(checked)
         self.neg_btn.setEnabled(checked)
-
         self.set_mode_changed.emit(checked)
 
     def change_point_type(self, p_type):
@@ -189,73 +228,42 @@ class OptimizationPanel(BasePanel):
         self.point_type_changed.emit(p_type)
 
     def on_thresh_changed(self, value):
-        self.thresh_label.setText(f"{value / 1000.0:.2f}x")
-
-    def on_run_clicked(self):
-        self.run_optimization.emit(self.thresh_slider.value() / 1000.0)
-
-    def clear_points(self):
-        if not self.picked_points: 
-            return
-        reply = QMessageBox.question(self, 'Clear', '모든 포인트를 삭제하시겠습니까?',
-                                   QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-        if reply == QMessageBox.StandardButton.Yes:
-            self.picked_points = []
-            self.points_updated.emit([])
-            self.emit_status("Points cleared.")
+        self.thresh_label.setText(f"{value}")
 
     def save_points(self):
-        """포인트 저장"""
         if not self.picked_points:
             QMessageBox.warning(self, "Warning", "저장할 포인트가 없습니다.")
             return
-
         default_path = "./resources/Points"
-        if not os.path.exists(default_path):
-            os.makedirs(default_path, exist_ok=True)
-            
+        os.makedirs(default_path, exist_ok=True)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         default_file = os.path.join(default_path, f"points_{timestamp}.json")
-
-        file_path, _ = QFileDialog.getSaveFileName(
-            self, "Save Points", default_file, "JSON Files (*.json);;All Files (*)"
-        )
-        
+        file_path, _ = QFileDialog.getSaveFileName(self, "Save Points", default_file, "JSON Files (*.json)")
         if file_path:
-            try:
-                with open(file_path, 'w') as f:
-                    # [수정] set() 제거 - 딕셔너리 리스트는 set으로 중복 제거 불가능 (TypeError 발생 원인)
-                    # 만약 중복 제거가 필요하다면 별도 로직이 필요하지만, 보통 순서가 중요하므로 그대로 저장
-                    json.dump(self.picked_points, f, indent=4)
-                self.emit_status(f"Saved: {os.path.basename(file_path)}")
-                QMessageBox.information(self, "Success", f"포인트가 저장되었습니다.\n개수: {len(self.picked_points)}")
-            except Exception as e:
-                QMessageBox.critical(self, "Error", f"저장 실패: {e}")
+            with open(file_path, 'w') as f:
+                json.dump(self.picked_points, f, indent=4)
+            self.emit_status(f"Saved: {os.path.basename(file_path)}")
 
     def load_points(self):
-        """포인트 로드"""
         default_path = "./resources/Points"
-        if not os.path.exists(default_path):
-            os.makedirs(default_path, exist_ok=True)
-
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, "Load Points", default_path, "JSON Files (*.json);;All Files (*)"
-        )
-        
+        if not os.path.exists(default_path): os.makedirs(default_path, exist_ok=True)
+        file_path, _ = QFileDialog.getOpenFileName(self, "Load Points", default_path, "JSON Files (*.json)")
         if file_path:
             try:
                 with open(file_path, 'r') as f:
                     data = json.load(f)
-                    
                 if isinstance(data, list):
                     self.picked_points = data
-                    self.points_updated.emit(self.picked_points) # 메인 윈도우에 전달하여 화면 갱신
+                    self.points_updated.emit(self.picked_points)
                     self.emit_status(f"Loaded {len(self.picked_points)} points.")
-                    QMessageBox.information(self, "Success", f"포인트 로드 완료.\n개수: {len(self.picked_points)}")
-                else:
-                    QMessageBox.warning(self, "Error", "올바르지 않은 파일 형식입니다.")
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"로드 실패: {e}")
+
+    def set_image_by_path(self, file_path):
+        if os.path.exists(file_path):
+            self.update_image(QImage(file_path))
+        else:
+            self.image_display.setText("File Not Found")
 
     def update_image(self, qimage):
         pixmap = QPixmap.fromImage(qimage)
@@ -263,3 +271,8 @@ class OptimizationPanel(BasePanel):
                                     Qt.AspectRatioMode.KeepAspectRatio, 
                                     Qt.TransformationMode.SmoothTransformation)
         self.image_display.setPixmap(scaled_pixmap)
+
+    def emit_status(self, msg):
+        # BasePanel에는 statusbar 접근 권한이 없으므로 print로 대체하거나
+        # MainWindow에서 연결된 시그널을 통해 처리해야 함.
+        print(f"[OptPanel] {msg}")

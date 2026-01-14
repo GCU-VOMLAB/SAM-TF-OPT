@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import (QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
                            QSizePolicy) 
 from PyQt6.QtCore import pyqtSignal, Qt
 from src.gui.panel.base_panel import BasePanel
+import vtk
 
 
 class RenderingPanel(BasePanel):
@@ -414,3 +415,50 @@ class RenderingPanel(BasePanel):
                 except Exception as e:
                     print(f"❌ 카메라 설정 실패: {e}")
         return False
+    
+    def add_point_3d(self, world_pos, p_type="positive"):
+        """
+        3D 월드 좌표에 구(Sphere) 마커 추가 (카메라 회전 시 객체에 고정됨)
+        """
+        if not self.vtk_renderer or not hasattr(self.vtk_renderer, 'renderer'):
+            return
+
+        x, y, z = world_pos
+        
+        # 1. Sphere Source 생성
+        sphere = vtk.vtkSphereSource()
+        sphere.SetCenter(x, y, z)
+        sphere.SetRadius(2.0)  # 볼륨 크기에 맞춰 조절 필요 (예: 2mm)
+        sphere.SetThetaResolution(16)
+        sphere.SetPhiResolution(16)
+        
+        # 2. Mapper & Actor 설정
+        mapper = vtk.vtkPolyDataMapper()
+        mapper.SetInputConnection(sphere.GetOutputPort())
+        
+        actor = vtk.vtkActor()
+        actor.SetMapper(mapper)
+        
+        # 색상 설정 (Pos: 파랑, Neg: 빨강)
+        if p_type == "positive":
+            actor.GetProperty().SetColor(0.0, 1.0, 0.0) # Green for clarity
+        else:
+            actor.GetProperty().SetColor(1.0, 0.0, 0.0)
+            
+        # 3. 렌더러에 추가 및 저장 (나중에 삭제를 위해)
+        self.vtk_renderer.renderer.AddActor(actor)
+        
+        if not hasattr(self, 'markers_3d'):
+            self.markers_3d = []
+        self.markers_3d.append(actor)
+        
+        self.vtk_renderer.vtk_widget.GetRenderWindow().Render()
+        print(f"📍 3D Marker Added at ({x:.2f}, {y:.2f}, {z:.2f})")
+
+    def clear_3d_markers(self):
+        """모든 3D 마커 제거"""
+        if hasattr(self, 'markers_3d'):
+            for actor in self.markers_3d:
+                self.vtk_renderer.renderer.RemoveActor(actor)
+            self.markers_3d = []
+            self.vtk_renderer.vtk_widget.GetRenderWindow().Render()
