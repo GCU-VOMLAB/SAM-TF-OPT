@@ -453,7 +453,7 @@ class RenderingPanel(BasePanel):
         self.markers_3d.append(actor)
         
         self.vtk_renderer.vtk_widget.GetRenderWindow().Render()
-        print(f"📍 3D Marker Added at ({x:.2f}, {y:.2f}, {z:.2f})")
+        # print(f"📍 3D Marker Added at ({x:.2f}, {y:.2f}, {z:.2f})")
 
     def clear_3d_markers(self):
         """모든 3D 마커 제거"""

@@ -96,7 +96,7 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.rendering_panel = RenderingPanel()
         self.center_layout.addWidget(self.rendering_panel)
         
-        self.optimization_panel = OptimizationPanel()
+        self.optimization_panel = OptimizationPanel(rendering_instance=self.rendering_panel)
         self.right_layout.addWidget(self.optimization_panel)
         
         self.tf_panel.rendering_panel = self.rendering_panel
@@ -121,6 +121,8 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.optimization_panel.check_sam.connect(self.on_check_sam)
         self.optimization_panel.points_updated.connect(self.on_points_updated)
         
+        self.optimization_panel.tf_update_requested.connect(self.tf_panel.apply_external_nodes)
+
         # 렌더러의 2D 피킹 시그널 연결
         if hasattr(self.rendering_panel.vtk_renderer, 'point_2d_picked'):
             self.rendering_panel.vtk_renderer.point_2d_picked.connect(self.on_point_2d_picked)
@@ -306,7 +308,7 @@ class VolumeRenderingMainWindow(QMainWindow):
             # - 'picked_points': List of (x, y, z) world coordinates
             # - 'picked_intensities': List of intensity values at picked points
             # - 'target_range': (min, max) intensity range of targets
-
+            
             #TODO: 아마도 post-processing이 필요할 수도 있음
             #지금도 이빨같은거 하면 다른 영역이 선택되기도 함
             if len(results.get('picked_intensities', [])) > 0:
@@ -314,6 +316,8 @@ class VolumeRenderingMainWindow(QMainWindow):
                 self.rendering_panel.clear_3d_markers()
                 # #                     
                 # for p in world_points[::10]:  # 너무 많으면 렌더링 느려지므로 샘플링 // 전체 확인용 
+                #     self.rendering_panel.add_point_3d(p, "positive")                
+                # for p in results['picked_points']:  # 너무 많으면 렌더링 느려지므로 샘플링 // 전체 확인용 
                 #     self.rendering_panel.add_point_3d(p, "positive")
 
                 # 가운데 점 하나만 디버깅용 
@@ -335,6 +339,7 @@ class VolumeRenderingMainWindow(QMainWindow):
                     'profiles': results['profiles'],
                     'target_indices': results['target_indices'],
                     'target_range': (min_v, max_v),
+                    'picked_points' : results['picked_points'],
                     "current_tf_nodes": self.tf_panel.tf_widget.get_nodes(),
                 }
                 self.optimization_panel.set_analyzer_result(analyzer_results)

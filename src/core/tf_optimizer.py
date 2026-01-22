@@ -12,92 +12,104 @@ class TFOptimizer:
         self.data = analyzer_data
         self.initial_nodes = current_tf_nodes
         
-        # 초기 Nodes를 256 LUT 배열로 변환
-        self.base_lut = self._nodes_to_lut(current_tf_nodes)
-        
-        # 비용 함수 초기화 (Base LUT 전달)
-        self.cost_function = VisibilityCostFunction(analyzer_data, self.base_lut)
+        # print(type(self.data['projected_2d_points']))
+        # print(self.data['projected_2d_points'])
 
-    def optimize(self, ftol=1e-3, maxiter=30):
-        print("🚀 Relative Optimization Started...")
+        # 초기 Nodes를 256 LUT 배열로 변환
+        # self.base_lut = self._nodes_to_lut(current_tf_nodes)
+        self.tents_base_info = self._extract_all_tents(self.initial_nodes)
+
+        # 비용 함수 초기화 (Base LUT 전달)
+        # self.cost_function = VisibilityCostFunction(analyzer_data, self.base_lut)
+        self.x0 = []
+        for tent in self.tents_base_info:
+            self.x0.append(float(tent['peak']))
+
+    def _extract_all_tents(self, nodes):
+        """
+        [Intensity, R, G, B, A] 노드 리스트에서 개별 Tent 구조를 분리 및 추출
+        결과: [{'mu': 중심, 'r':.., 'g':.., 'b':.., 'range':.., 'peak':..}, ...]
+        """
+        tents = []
+        n = len(nodes)
+        i = 0
         
-        # 파라미터 정의: [Boost Amplitude, Boost Width, Global Damping]
-        # x[0] (Boost): 0.0(변화없음) ~ 1.0(강한 강조)
-        # x[1] (Width): 5.0 ~ 30.0
-        # x[2] (Damp): 0.0(다 지움) ~ 1.0(그대로 유지)
+        while i < n:
+            # Opacity가 있는 노드(Peak 후보) 찾기
+            if nodes[i][4] > 0:
+                # 현재 노드가 Peak라고 가정 (주변 0-opacity 노드 확인)
+                peak_node = nodes[i]
+                left_node = nodes[i-1] if i > 0 else nodes[i]
+                right_node = nodes[i+1] if i < n-1 else nodes[i]
+                
+                # 파라미터 계산
+                mu = peak_node[0]
+                
+                # ✅ Range: Peak에서 양 끝점까지의 '반지름' (평균 거리)
+                left_dist = left_node[0]
+                right_dist = right_node[0]
+                op_range = (left_dist + right_dist) / 2.0  # 평균 반지름
+                
+                # ✅ Peak opacity 값
+                op_peak = peak_node[4]
+                
+                tents.append({
+                    'mu': mu,
+                    'r': peak_node[1], 'g': peak_node[2], 'b': peak_node[3],
+                    'left': left_dist,
+                    'right' : right_dist,
+                    'peak': op_peak
+                })
+                i += 2 # Peak와 Right Boundary를 건너뜀
+            else:
+                i += 1
         
-        # 초기값: 약간 강조하고, 배경은 살짝 어둡게(0.8) 시작
-        x0 = [0.3, 15.0, 0.8]
-        bounds = [(0.0, 1.0), (5.0, 50.0), (0.1, 1.0)]
-        
+        print(f"📊 Detected {len(tents)} Tents from TF nodes.")
+        return tents
+
+    def optimize(self, ftol=1e-3, maxiter=50):
+        # [조건 6] Nelder-Mead 알고리즘 사용 (다중 파라미터 최적화)
         res = minimize(
-            self.cost_function, 
-            x0, 
-            method='L-BFGS-B', 
-            bounds=bounds,
-            options={'ftol': ftol, 'maxiter': maxiter}
+            self.loss_function,
+            self.x0,
+            method='Nelder-Mead',
+            options={'xatol': ftol, 'maxiter': maxiter}
         )
         
-        if res.success:
-            print(f"✅ Optimized Delta: Boost={res.x[0]:.2f}, Damp={res.x[2]:.2f}")
-            return self._apply_result_to_nodes(res.x)
-        else:
-            print("⚠️ Converge failed, applying best effort.")
-            return self._apply_result_to_nodes(res.x)
+        # 최적화된 파라미터로 노드 재구성
+        return self._apply_all_tents_to_nodes(res.x)
 
-    def _nodes_to_lut(self, nodes):
-        """TF Nodes -> 256 Opacity Array 변환"""
-        lut = np.zeros(256)
-        sorted_nodes = sorted(nodes, key=lambda x: x[0])
-        
-        for i in range(256):
-            t = i / 255.0
-            if t <= sorted_nodes[0][0]: val = sorted_nodes[0][4]
-            elif t >= sorted_nodes[-1][0]: val = sorted_nodes[-1][4]
-            else:
-                for j in range(len(sorted_nodes)-1):
-                    if sorted_nodes[j][0] <= t <= sorted_nodes[j+1][0]:
-                        r = (t - sorted_nodes[j][0]) / (sorted_nodes[j+1][0] - sorted_nodes[j][0])
-                        val = sorted_nodes[j][4]*(1-r) + sorted_nodes[j+1][4]*r
-                        break
-            lut[i] = val
-        return lut
+    def loss_function(self, params):
+        """
+        [조건 5] SAM 결과와 GT Mask의 차이 계산
+        params: [range1, peak1, range2, peak2, ...]
+        data['2d_point']
+        data['GT_3d_mask']
 
-    def _apply_result_to_nodes(self, params):
+        1. 2d point(1번 - main_window랑 연결) -> sam -> mask vs GT mask -> loss
+        2. {intermediate TF -> Rendering} -> 2d point -> sam -> mask vs GT mask -> loss
+        3. 수렴할 때까지 반복
         """
-        최적화된 파라미터(LUT 변형)를 다시 GUI용 Node 리스트로 변환.
-        기존 노드를 유지하되, 타겟 구간에 '가우시안 노드'를 추가하고, 
-        기존 노드들의 Opacity를 Damping하는 방식.
-        """
-        boost_amp, boost_width, damp_factor = params
-        target_range = self.data['target_range']
-        mu = (target_range[0] + target_range[1]) / 2.0
-        
+        print(params)
+        loss = np.random.random()
+        return loss
+
+    def _apply_all_tents_to_nodes(self, optimized_params):
+        """최적화된 파라미터 리스트를 다시 GUI용 [I, R, G, B, A] 노드 리스트로 변환"""
         new_nodes = []
         
-        # 1. 기존 노드 Damping (배경 억제)
-        for node in self.initial_nodes:
-            # node: [pos, r, g, b, alpha]
-            # alpha 값에 damp_factor 곱하기
-            new_node = list(node)
-            new_node[4] *= damp_factor 
-            new_nodes.append(new_node)
+        for i, tent in enumerate(self.tents_base_info):
+            # 최적화된 값 추출 (2개씩 한 쌍)
+            op_peak = max(0.0, min(1, optimized_params[i]))
             
-        # 2. 타겟 부스팅 노드 추가 (Additive Effect)
-        # 단순히 노드를 추가하면 선형 보간으로 인해 모양이 망가질 수 있으므로,
-        # 타겟 중심부에 새로운 노드를 삽입합니다.
-        
-        # Boost Peak Node (Reddish Color for Saliency)
-        # 위치: mu, Opacity: boost_amp (기존 값에 더해지는 효과를 위해 높게 설정)
-        peak_node = [mu/255.0, 1.0, 0.2, 0.2, min(1.0, boost_amp + 0.2)] 
-        
-        # 범위를 잡아주는 앵커 노드들
-        left_node = [max(0, (mu - boost_width)/255.0), 1.0, 0.2, 0.2, 0.0]
-        right_node = [min(1.0, (mu + boost_width)/255.0), 1.0, 0.2, 0.2, 0.0]
-        
-        new_nodes.append(left_node)
-        new_nodes.append(peak_node)
-        new_nodes.append(right_node)
-        
-        # 위치 기준 정렬
+            lft = tent['left']
+            rgt = tent['right']
+            mu = tent['mu']
+            r, g, b = tent['r'], tent['g'], tent['b']
+            
+            # Tent 재구성 (Left 0, Peak, Right 0)
+            new_nodes.append([lft, 0.0, 0.0, 0.0, 0.0])
+            new_nodes.append([mu, r, g, b, op_peak])
+            new_nodes.append([rgt, 0.0, 0.0, 0.0, 0.0])
+            
         return sorted(new_nodes, key=lambda x: x[0])

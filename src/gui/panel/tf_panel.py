@@ -465,3 +465,21 @@ class TransferFunctionPanel(BasePanel):
         if self.clipping_panel:
             return self.clipping_panel.get_clipping_ranges()
         return None
+    
+    # optimization된 새로운 노드를 적용
+    def apply_external_nodes(self, new_nodes):
+        """외부(OptimizationPanel)에서 최적화된 TF 노드를 적용하는 함수"""
+        if new_nodes is None:
+            return
+
+        print("🔄 Applying Optimized TF Nodes...")
+        
+        # 1. TF 위젯의 UI를 업데이트 (그래프 갱신)
+        # (TransferFunctionWidget에 set_transfer_function_from_array 메서드가 있다고 가정)
+        self.tf_widget.set_transfer_function_from_array(new_nodes)
+        
+        # 2. 내부 변수 업데이트
+        self.global_tf = new_nodes
+        
+        # 3. ★중요★ 변경 사실을 렌더링 패널에 알림
+        self.tf_changed.emit(self.global_tf)

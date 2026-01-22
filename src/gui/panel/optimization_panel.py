@@ -8,6 +8,8 @@ from PyQt6.QtCore import pyqtSignal, Qt
 from PyQt6.QtGui import QPixmap, QImage
 from src.gui.panel.base_panel import BasePanel
 from src.core.tf_optimizer import TFOptimizer
+from PIL import Image, ImageDraw
+import vtk
 
 class OptimizationPanel(BasePanel):
     """SAM 결과 이미지 표시 및 최적화 컨트롤 패널"""
@@ -25,11 +27,12 @@ class OptimizationPanel(BasePanel):
     # [NEW] TF 변경 요청 시그널 (MainWindow -> TFPanel로 전달)
     tf_update_requested = pyqtSignal(list)
 
-    def __init__(self):
+    def __init__(self,rendering_instance):
         self.is_set_mode = False
         self.current_point_type = "positive"
         self.picked_points = [] 
-        
+        self.rendering_instance = rendering_instance
+
         super().__init__("Optimization & SAM", collapsible=False)
 
     def setup_content(self):
@@ -175,21 +178,82 @@ class OptimizationPanel(BasePanel):
             QMessageBox.warning(self, "Warning", "먼저 SAM을 실행하여 마스크를 생성해주세요 (Check SAM).")
             return
 
+        # 폴더가 없으면 생성
+        save_dir = "./resources/GT_Point_Mask"
+        os.makedirs(save_dir, exist_ok=True)
+
+        # 파일명 생성 (mask_YYYYMMDD_HHMMSS.png)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        file_name = f"GT_mask_{timestamp}.png"
+        file_path = os.path.join(save_dir, file_name)
+
         try:
             self.emit_status("Running Optimization... Please wait.")
+
+            # 0. 3D point 가져오기
+            picked_points = self.last_analyzer_result.get('picked_points', [])
+
+            if len(picked_points) == 0:
+                QMessageBox.warning(self, "Warning", "투영할 3D 포인트가 없습니다.")
+                return
             
+            # 현재 렌더러 불러오기
+            renderer = self.rendering_instance.vtk_renderer
+            
+            # 3D → 2D 투영하여 GT 생성
+            projection_result = self.project_points_to_binary_mask(renderer, picked_points)
+            
+            if projection_result is None:
+                QMessageBox.warning(self, "Error", "GT Mask 생성 실패")
+                return
+            
+            gt_binary_mask = projection_result['binary_mask']
+            projected_2d_points = projection_result['projected_points']
+
+            # ============================================
+            # 2D Point 정보 출력 및 샘플링
+            # ============================================
+            # print("=" * 60)
+            # print("📍 Projected 2D Points Information")
+            # print("=" * 60)
+            
+            # 샘플링 수행 (일단 2d point들 중에 평균값으로 설정함 -> 가장 가운데로 판단)
+            pixel_points = np.array([d["pixel_pos"] for d in projected_2d_points], dtype=np.float32)  # (N, 2)
+
+            sampled_points = pixel_points.mean(axis=0)   # array([mean_x, mean_y])
+            # 필요하면 list로
+            sampled_points = sampled_points.tolist()
+
+            print("=" * 60)
+            
+            # 샘플링된 포인트를 사용하도록 업데이트
+            # projected_2d_points: list[dict]  (지금 보여준 형식)
+            projection_result['projected_points'] = sampled_points
+            projected_2d_points = sampled_points
+            
+            # ============================================
+            # GT 저장 및 표시
+            # ============================================
+            gt_mask_image = Image.fromarray((gt_binary_mask * 255).astype(np.uint8), mode='L')
+            gt_mask_image.save(file_path)
+            self.set_image_from_binary_mask(gt_binary_mask)
+            self.emit_status(f"GT Mask saved: {file_name}")
+
             # 1. 현재 TF 노드 가져오기
             current_nodes = self.last_analyzer_result.get('current_tf_nodes', [])
             
             # 2. 최적화 파라미터 가져오기 (UI)
             maxiter = self.thresh_slider.value()
             ftol = self.spin_ftol.value()
-            
+
             # 3. Optimizer 초기화 및 실행
+            self.last_analyzer_result['gt_binary_mask'] = gt_binary_mask
+            self.last_analyzer_result['projected_2d_points'] = projected_2d_points
+
             optimizer = TFOptimizer(self.last_analyzer_result, current_nodes)
             
             # (옵션으로 maxiter 등을 전달할 수 있게 Optimizer 수정 가능)
-            new_nodes = optimizer.optimize(ftol=ftol, maxiter=maxiter) 
+            new_nodes = optimizer.optimize(ftol=ftol, maxiter=maxiter)
             
             # 4. 결과 적용
             if new_nodes:
@@ -204,6 +268,137 @@ class OptimizationPanel(BasePanel):
             import traceback
             traceback.print_exc()
             QMessageBox.critical(self, "Error", f"Optimization failed: {e}")
+
+    def project_points_to_binary_mask(self, renderer, picked_points):
+        """
+        VTK 렌더러를 사용하여 3D 포인트들을 2D로 투영하고 binary mask 생성
+        
+        Args:
+            renderer: VTKVolumeRenderer 인스턴스
+            picked_points: List of 3D points (can be list of arrays or list of dicts)
+            
+        Returns:
+            numpy array: Binary mask (H, W) with 0 and 1 values
+        """
+        try:
+            # VTK 렌더러와 렌더 윈도우 가져오기
+            if not hasattr(renderer, 'renderer') or not renderer.renderer:
+                self.emit_status("Error: VTK renderer not available")
+                return None
+                
+            vtk_renderer = renderer.renderer
+            render_window = renderer.vtk_widget.GetRenderWindow()
+            
+            # 현재 렌더 윈도우 크기 가져오기
+            width, height = render_window.GetSize()
+            
+            if width == 0 or height == 0:
+                self.emit_status("Error: Invalid render window size")
+                return None
+            
+            # Binary mask 초기화 (모두 0으로)
+            binary_mask = np.zeros((height, width), dtype=np.uint8)
+            
+            # 카메라 가져오기
+            camera = vtk_renderer.GetActiveCamera()
+            if not camera:
+                self.emit_status("Error: Camera not available")
+                return None
+            
+            # vtkCoordinate를 사용한 월드->디스플레이 좌표 변환
+            coordinate = vtk.vtkCoordinate()
+            coordinate.SetCoordinateSystemToWorld()
+            
+            projected_2d_points = []
+            
+            for point_data in picked_points:
+                # 데이터 타입에 따라 처리
+                if isinstance(point_data, dict):
+                    world_pos = point_data.get('world_pos')
+                    point_type = point_data.get('point_type', 'positive')
+                elif isinstance(point_data, (list, tuple, np.ndarray)):
+                    # numpy array나 리스트인 경우
+                    world_pos = point_data
+                    point_type = 'positive'  # 기본값
+                else:
+                    continue
+                
+                if world_pos is None or len(world_pos) != 3:
+                    continue
+                
+                # 3D 월드 좌표 설정
+                coordinate.SetValue(float(world_pos[0]), float(world_pos[1]), float(world_pos[2]))
+                
+                # 디스플레이 좌표로 변환 (픽셀 좌표)
+                display_pos = coordinate.GetComputedDisplayValue(vtk_renderer)
+                
+                # VTK의 디스플레이 좌표는 좌하단이 원점이므로 Y 좌표 반전
+                x_pixel = int(display_pos[0])
+                y_pixel = int(height - display_pos[1] - 1)
+                
+                # 이미지 범위 내에 있는지 확인
+                if 0 <= x_pixel < width and 0 <= y_pixel < height:
+                    projected_2d_points.append({
+                        'pixel_pos': (x_pixel, y_pixel),
+                        'world_pos': world_pos,
+                        'point_type': point_type
+                    })
+                    
+                    # Positive 포인트만 마스크에 표시
+                    if point_type == "positive":
+                        binary_mask[y_pixel, x_pixel] = 1
+                        
+                    # print(f"✓ Projected: World {world_pos} -> Pixel ({x_pixel}, {y_pixel})")
+                else:
+                    print(f"⚠ Point outside view: ({x_pixel}, {y_pixel})")
+            
+            if len(projected_2d_points) == 0:
+                self.emit_status("Warning: No points projected within view")
+                return None
+            
+            self.emit_status(f"✓ Projected {len(projected_2d_points)} points to 2D mask")
+            return {
+                'binary_mask': binary_mask,
+                'projected_points': projected_2d_points
+            }
+            
+        except Exception as e:
+            import traceback
+            self.emit_status(f"Error in projection: {str(e)}")
+            print(f"❌ Projection error: {e}")
+            traceback.print_exc()
+            return None
+    
+    def set_image_from_binary_mask(self, binary_mask: np.ndarray):
+        """
+        binary_mask: (H, W) with values in {0,1} or {0,255} or bool
+        -> self.image_display(QLabel)에 표시
+        """
+        if binary_mask is None:
+            self.image_display.setText("No Mask")
+            return
+
+        # 1) uint8 (0~255)로 정규화
+        if binary_mask.dtype == np.bool_:
+            mask_u8 = (binary_mask.astype(np.uint8) * 255)
+        else:
+            m = binary_mask
+            # 값이 0~1이면 255 스케일
+            if m.max() <= 1:
+                mask_u8 = (m.astype(np.float32) * 255).astype(np.uint8)
+            else:
+                mask_u8 = m.astype(np.uint8)
+
+        # 2) QImage 생성 (Grayscale8)
+        h, w = mask_u8.shape
+        bytes_per_line = w  # Grayscale8은 1 byte/pixel
+        qimg = QImage(mask_u8.data, w, h, bytes_per_line, QImage.Format.Format_Grayscale8)
+
+        # ⚠️ 중요: numpy 메모리 참조 문제 방지 (copy 필수)
+        qimg = qimg.copy()
+
+        # 3) 기존 함수로 표시
+        self.update_image(qimg)
 
     # --- 데이터 수신 (MainWindow에서 호출) ---
     def set_analyzer_result(self, result):
