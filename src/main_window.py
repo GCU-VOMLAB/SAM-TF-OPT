@@ -20,6 +20,8 @@ from src.gui.panel.rendering_panel import RenderingPanel
 from src.gui.panel.optimization_panel import OptimizationPanel
 from src.core.support_sam import SAMService
 from src.core.feature_analyzer import FeatureAnalyzer
+from src.core.tf_optimizer import TFOptimizer
+from src.core.support_optimization import OptimizationWorker
 
 class VolumeRenderingMainWindow(QMainWindow):
     """간결화된 메인 윈도우 - Standard 렌더링 및 SAM 최적화 지원"""
@@ -96,7 +98,7 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.rendering_panel = RenderingPanel()
         self.center_layout.addWidget(self.rendering_panel)
         
-        self.optimization_panel = OptimizationPanel(rendering_instance=self.rendering_panel)
+        self.optimization_panel = OptimizationPanel()
         self.right_layout.addWidget(self.optimization_panel)
         
         self.tf_panel.rendering_panel = self.rendering_panel
@@ -122,6 +124,7 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.optimization_panel.points_updated.connect(self.on_points_updated)
         
         self.optimization_panel.tf_update_requested.connect(self.tf_panel.apply_external_nodes)
+        self.optimization_panel.run_optimization_requested.connect(self.start_optimization_process)
 
         # 렌더러의 2D 피킹 시그널 연결
         if hasattr(self.rendering_panel.vtk_renderer, 'point_2d_picked'):
@@ -351,10 +354,109 @@ class VolumeRenderingMainWindow(QMainWindow):
     def on_sam_error(self, msg):
         print("SAM error:", msg)
 
+    def start_optimization_process(self, params):
+        """최적화 스레드 시작 준비 및 실행"""
+        
+        # 1. 데이터 준비 (Analyzer Result)
+        analyzer_data = self.optimization_panel.last_analyzer_result
+        if not analyzer_data: return
+
+        picked_points = analyzer_data.get('picked_points', [])
+        
+        # 2. RenderingPanel에 Projection 요청 (Controller 역할)
+        proj_data = self.rendering_panel.get_projection_data(picked_points)
+        
+        if not proj_data or not proj_data['projected_points']:
+            QMessageBox.warning(self, "Error", "포인트 투영 실패")
+            return
+            
+        # 3. 데이터 패키징
+        gt_mask = proj_data['binary_mask']
+        projected_points_list = [p['pixel_pos'] for p in proj_data['projected_points']]
+
+        # select random single point for verification
+        if len(projected_points_list) > 1:
+            import random
+            selected = random.choice(projected_points_list)
+            print(f"투영된 포인트 중 랜덤 선택: {selected}")
+        
+        # GT 마스크 확인용 UI 업데이트
+        self.optimization_panel.set_image_from_binary_mask(gt_mask)
+
+        # 4. SAM Wrapper 준비 (기존 SAMService의 wrapper 재사용 혹은 신규 생성)
+        # 스레드 안전을 위해 SAMService 내부의 _sam 객체를 사용하거나, 
+        # Worker 내부에서 로드하도록 할 수 있습니다. 
+        # 여기서는 편의상 sam_model._worker._sam 을 사용한다고 가정합니다.
+        # (실제로는 SAMService에 get_wrapper() 메서드를 만드는게 좋습니다)
+        sam_wrapper = self.sam_model._worker._sam 
+
+        # 5. Optimizer 인스턴스 생성
+        current_nodes = self.tf_panel.tf_widget.get_nodes()
+        optimizer = TFOptimizer(analyzer_data, current_nodes)
+
+        # 6. Worker & Thread 생성
+        self.opt_thread = QThread()
+        self.opt_worker = OptimizationWorker(
+            optimizer, 
+            sam_wrapper, 
+            gt_mask, 
+            selected,
+            projected_points_list
+        )
+        self.opt_worker.moveToThread(self.opt_thread)
+
+        # 시그널 연결
+        self.opt_thread.started.connect(self.opt_worker.run)
+        self.opt_worker.finished.connect(self.opt_thread.quit)
+        self.opt_worker.finished.connect(self.opt_worker.deleteLater)
+        self.opt_thread.finished.connect(self.opt_thread.deleteLater)
+        
+        # [핵심] 동기화 렌더링 요청 처리
+        self.opt_worker.request_render_sync.connect(self.handle_sync_render_request)
+        
+        # 결과 처리
+        self.opt_worker.result_ready.connect(self.on_optimization_finished)
+
+        # 시작
+        self.statusBar().showMessage("Running Optimization...")
+        self.opt_thread.start()
+
+    def handle_sync_render_request(self, new_nodes):
+        """
+        워커 스레드가 멈춰있는 동안 메인 스레드에서 실행됨
+        """
+        if hasattr(self.tf_panel, 'tf_widget'):
+            self.tf_panel.tf_widget.set_nodes(new_nodes)
+            self.rendering_panel.update_transfer_function(self.tf_panel.tf_widget.get_nodes())
+
+        
+        self.rendering_panel.vtk_renderer.vtk_widget.GetRenderWindow().Render()
+        
+        if self.rendering_panel.vtk_renderer:
+            # 렌더링 윈도우 가져오기
+            render_window = self.rendering_panel.vtk_renderer.vtk_widget.GetRenderWindow()
+            
+            # (옵션) 렌더러가 데이터 변경을 인지하도록 강제 Modified 호출이 필요할 수 있음
+            self.rendering_panel.vtk_renderer.standard_property.Modified()
+            
+            # 그리기 명령
+            render_window.Render()
+        
+        # 4. 화면 캡처 (이제 바뀐 화면이 캡처됨)
+        image_path = self.rendering_panel.save_current_rendering(return_filename=True)
+        
+        # 4. 결과 경로를 워커에게 전달하고 워커 깨움
+        self.opt_worker.set_rendered_image(image_path)
+
+    def on_optimization_finished(self, final_nodes):
+        self.statusBar().showMessage("Optimization Completed.")
+        QMessageBox.information(self, "Success", "최적화가 완료되었습니다.")
+        # 최종 TF 적용은 이미 handle_sync_render_request의 마지막 호출로 되어있음
+
+
     def closeEvent(self, e):
         self.sam.shutdown()
         super().closeEvent(e)
-
 
     # --- 볼륨 핸들러들 ---
     def on_volume_loaded(self, volume_data):

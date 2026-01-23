@@ -499,6 +499,19 @@ class TransferFunctionWidget(QWidget):
     def get_nodes(self):
         """노드의 깊은 복사 반환"""
         return [node[:] for node in self.nodes]
+
+    def set_nodes(self, nodes):
+        """노드 설정"""
+        if nodes is None or len(nodes) == 0:
+            return
+        self.nodes = [node[:] for node in nodes]
+
+        # 최소 2개 노드 보장
+        if len(self.nodes) < 2:
+            self.nodes = [node[:] for node in self.default_nodes]
+        
+        self.selected_node = -1
+        self.update()
     
     def set_transfer_function_from_array(self, tf_array):
         """TF 배열에서 노드 생성하여 설정"""

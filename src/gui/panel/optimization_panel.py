@@ -8,31 +8,27 @@ from PyQt6.QtCore import pyqtSignal, Qt
 from PyQt6.QtGui import QPixmap, QImage
 from src.gui.panel.base_panel import BasePanel
 from src.core.tf_optimizer import TFOptimizer
-from PIL import Image, ImageDraw
 import vtk
+import numpy as np
 
 class OptimizationPanel(BasePanel):
     """SAM 결과 이미지 표시 및 최적화 컨트롤 패널"""
     
     # 시그널 정의
     set_mode_changed = pyqtSignal(bool)
-    point_type_changed = pyqtSignal(str)
-    
-    # [수정] 최적화 실행 시그널은 내부에서 처리하므로 외부 전달용 시그널은 선택적
-    # run_optimization = pyqtSignal(float) 
-    
+    point_type_changed = pyqtSignal(str)    
     check_sam = pyqtSignal()
     points_updated = pyqtSignal(list)
+    run_optimization_requested = pyqtSignal(dict)
     
     # [NEW] TF 변경 요청 시그널 (MainWindow -> TFPanel로 전달)
     tf_update_requested = pyqtSignal(list)
 
-    def __init__(self,rendering_instance):
+    def __init__(self):
         self.is_set_mode = False
         self.current_point_type = "positive"
         self.picked_points = [] 
-        self.rendering_instance = rendering_instance
-
+        self.last_analyzer_result = None
         super().__init__("Optimization & SAM", collapsible=False)
 
     def setup_content(self):
@@ -169,105 +165,21 @@ class OptimizationPanel(BasePanel):
     # --- 최적화 실행 로직 ---
     def on_run_optimization_clicked(self):
         """
-        [핵심] 최적화 버튼 클릭 시 실행되는 함수
-        1. SAM 마스크를 기반으로 Feature Analysis 수행
-        2. Visibility Optimizer 실행
-        3. 결과 TF 적용
+        최적화 버튼 클릭 시:
+        직접 로직을 돌리지 않고 파라미터만 모아서 MainWindow로 시그널 발송
         """
         if not hasattr(self, 'last_analyzer_result') or self.last_analyzer_result is None:
-            QMessageBox.warning(self, "Warning", "먼저 SAM을 실행하여 마스크를 생성해주세요 (Check SAM).")
+            QMessageBox.warning(self, "Warning", "먼저 SAM을 실행하여 분석 데이터를 생성해주세요.")
             return
 
-        # 폴더가 없으면 생성
-        save_dir = "./resources/GT_Point_Mask"
-        os.makedirs(save_dir, exist_ok=True)
-
-        # 파일명 생성 (mask_YYYYMMDD_HHMMSS.png)
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        file_name = f"GT_mask_{timestamp}.png"
-        file_path = os.path.join(save_dir, file_name)
-
-        try:
-            self.emit_status("Running Optimization... Please wait.")
-
-            # 0. 3D point 가져오기
-            picked_points = self.last_analyzer_result.get('picked_points', [])
-
-            if len(picked_points) == 0:
-                QMessageBox.warning(self, "Warning", "투영할 3D 포인트가 없습니다.")
-                return
-            
-            # 현재 렌더러 불러오기
-            renderer = self.rendering_instance.vtk_renderer
-            
-            # 3D → 2D 투영하여 GT 생성
-            projection_result = self.project_points_to_binary_mask(renderer, picked_points)
-            
-            if projection_result is None:
-                QMessageBox.warning(self, "Error", "GT Mask 생성 실패")
-                return
-            
-            gt_binary_mask = projection_result['binary_mask']
-            projected_2d_points = projection_result['projected_points']
-
-            # ============================================
-            # 2D Point 정보 출력 및 샘플링
-            # ============================================
-            # print("=" * 60)
-            # print("📍 Projected 2D Points Information")
-            # print("=" * 60)
-            
-            # 샘플링 수행 (일단 2d point들 중에 평균값으로 설정함 -> 가장 가운데로 판단)
-            pixel_points = np.array([d["pixel_pos"] for d in projected_2d_points], dtype=np.float32)  # (N, 2)
-
-            sampled_points = pixel_points.mean(axis=0)   # array([mean_x, mean_y])
-            # 필요하면 list로
-            sampled_points = sampled_points.tolist()
-
-            print("=" * 60)
-            
-            # 샘플링된 포인트를 사용하도록 업데이트
-            # projected_2d_points: list[dict]  (지금 보여준 형식)
-            projection_result['projected_points'] = sampled_points
-            projected_2d_points = sampled_points
-            
-            # ============================================
-            # GT 저장 및 표시
-            # ============================================
-            gt_mask_image = Image.fromarray((gt_binary_mask * 255).astype(np.uint8), mode='L')
-            gt_mask_image.save(file_path)
-            self.set_image_from_binary_mask(gt_binary_mask)
-            self.emit_status(f"GT Mask saved: {file_name}")
-
-            # 1. 현재 TF 노드 가져오기
-            current_nodes = self.last_analyzer_result.get('current_tf_nodes', [])
-            
-            # 2. 최적화 파라미터 가져오기 (UI)
-            maxiter = self.thresh_slider.value()
-            ftol = self.spin_ftol.value()
-
-            # 3. Optimizer 초기화 및 실행
-            self.last_analyzer_result['gt_binary_mask'] = gt_binary_mask
-            self.last_analyzer_result['projected_2d_points'] = projected_2d_points
-
-            optimizer = TFOptimizer(self.last_analyzer_result, current_nodes)
-            
-            # (옵션으로 maxiter 등을 전달할 수 있게 Optimizer 수정 가능)
-            new_nodes = optimizer.optimize(ftol=ftol, maxiter=maxiter)
-            
-            # 4. 결과 적용
-            if new_nodes:
-                self.tf_update_requested.emit(new_nodes) # Main Window -> TF Panel 업데이트
-                QMessageBox.information(self, "Success", "TF Optimization Completed!")
-                self.emit_status("Optimization Completed.")
-            else:
-                self.emit_status("Optimization Failed.")
-
-        except Exception as e:
-            print(f"Optimization Error: {e}")
-            import traceback
-            traceback.print_exc()
-            QMessageBox.critical(self, "Error", f"Optimization failed: {e}")
+        # UI에서 설정값 가져오기
+        params = {
+            'maxiter': self.thresh_slider.value(),
+            'ftol': self.spin_ftol.value()
+        }
+        
+        # MainWindow로 요청
+        self.run_optimization_requested.emit(params)
 
     def project_points_to_binary_mask(self, renderer, picked_points):
         """
@@ -453,6 +365,17 @@ class OptimizationPanel(BasePanel):
                     self.emit_status(f"Loaded {len(self.picked_points)} points.")
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"로드 실패: {e}")
+
+    def set_image_from_binary_mask(self, binary_mask):
+        if binary_mask is None: return
+        if binary_mask.dtype == np.bool_:
+            mask_u8 = (binary_mask.astype(np.uint8) * 255)
+        else:
+            mask_u8 = (binary_mask * 255).astype(np.uint8) if binary_mask.max() <= 1 else binary_mask.astype(np.uint8)
+            
+        h, w = mask_u8.shape
+        qimg = QImage(mask_u8.data, w, h, w, QImage.Format.Format_Grayscale8).copy()
+        self.update_image(qimg)
 
     def set_image_by_path(self, file_path):
         if os.path.exists(file_path):

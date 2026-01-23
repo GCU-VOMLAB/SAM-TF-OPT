@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import (QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
 from PyQt6.QtCore import pyqtSignal, Qt
 from src.gui.panel.base_panel import BasePanel
 import vtk
+import numpy as np
 
 
 class RenderingPanel(BasePanel):
@@ -462,3 +463,68 @@ class RenderingPanel(BasePanel):
                 self.vtk_renderer.renderer.RemoveActor(actor)
             self.markers_3d = []
             self.vtk_renderer.vtk_widget.GetRenderWindow().Render()
+
+    def get_projection_data(self, picked_points):
+        """
+        3D 월드 좌표들을 현재 카메라 뷰 기준으로 2D 좌표로 투영하고 GT Mask 생성
+        """
+        if not self.vtk_renderer or not self.vtk_renderer.renderer:
+            return None
+
+        renderer = self.vtk_renderer.renderer
+        render_window = self.vtk_renderer.vtk_widget.GetRenderWindow()
+        width, height = render_window.GetSize()
+
+        if width == 0 or height == 0:
+            return None
+
+        # Binary mask 초기화
+        binary_mask = np.zeros((height, width), dtype=np.uint8)
+        
+        # 좌표 변환기 설정
+        coordinate = vtk.vtkCoordinate()
+        coordinate.SetCoordinateSystemToWorld()
+
+        projected_2d_points = []
+        points_within_view = 0
+
+        for point_data in picked_points:
+            # 입력 데이터 포맷 처리 (Dict or List 호환)
+            if isinstance(point_data, dict):
+                world_pos = point_data.get('world_pos') or point_data.get('pos')
+                point_type = point_data.get('point_type') or point_data.get('type', 'positive')
+            else:
+                world_pos = point_data
+                point_type = 'positive'
+
+            if world_pos is None: continue
+
+            # 3D -> 2D 변환
+            coordinate.SetValue(float(world_pos[0]), float(world_pos[1]), float(world_pos[2]))
+            display_pos = coordinate.GetComputedDisplayValue(renderer)
+
+            # VTK(좌하단 원점) -> Image(좌상단 원점) Y축 반전
+            x_pixel = int(display_pos[0])
+            y_pixel = int(height - display_pos[1] - 1)
+
+            # 화면 범위 체크
+            if 0 <= x_pixel < width and 0 <= y_pixel < height:
+                points_within_view += 1
+                projected_2d_points.append({
+                    'pixel_pos': (x_pixel, y_pixel),
+                    'world_pos': world_pos,
+                    'point_type': point_type
+                })
+                
+                # Positive 포인트만 마스크에 표시 (학습용 GT)
+                if point_type == "positive":
+                    binary_mask[y_pixel, x_pixel] = 1
+
+        print(f"Projected {points_within_view} points inside view.")
+
+        return {
+            'binary_mask': binary_mask,
+            'projected_points': projected_2d_points,
+            'width': width,
+            'height': height
+        }

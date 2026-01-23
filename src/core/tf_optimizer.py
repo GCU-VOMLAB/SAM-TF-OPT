@@ -1,6 +1,5 @@
 import numpy as np
 from scipy.optimize import minimize
-from src.core.cost_function import VisibilityCostFunction
 
 class TFOptimizer:
     def __init__(self, analyzer_data, current_tf_nodes):
@@ -11,20 +10,12 @@ class TFOptimizer:
         """
         self.data = analyzer_data
         self.initial_nodes = current_tf_nodes
-        
-        # print(type(self.data['projected_2d_points']))
-        # print(self.data['projected_2d_points'])
-
-        # 초기 Nodes를 256 LUT 배열로 변환
-        # self.base_lut = self._nodes_to_lut(current_tf_nodes)
         self.tents_base_info = self._extract_all_tents(self.initial_nodes)
 
-        # 비용 함수 초기화 (Base LUT 전달)
-        # self.cost_function = VisibilityCostFunction(analyzer_data, self.base_lut)
         self.x0 = []
         for tent in self.tents_base_info:
             self.x0.append(float(tent['peak']))
-
+        self.external_loss_callback = None # [NEW] 콜백 저장용
     def _extract_all_tents(self, nodes):
         """
         [Intensity, R, G, B, A] 노드 리스트에서 개별 Tent 구조를 분리 및 추출
@@ -67,32 +58,29 @@ class TFOptimizer:
         print(f"📊 Detected {len(tents)} Tents from TF nodes.")
         return tents
 
-    def optimize(self, ftol=1e-3, maxiter=50):
-        # [조건 6] Nelder-Mead 알고리즘 사용 (다중 파라미터 최적화)
+    def optimize(self, ftol=1e-3, maxiter=50, loss_callback=None):
+        """
+        loss_callback: 함수(현재_파라미터) -> float
+        이것이 제공되면 내부 loss_function 대신 외부 로직(렌더링+SAM)을 수행함
+        """
+        self.external_loss_callback = loss_callback
+        
         res = minimize(
-            self.loss_function,
+            self.loss_wrapper, # 래퍼 함수 사용
             self.x0,
             method='Nelder-Mead',
             options={'xatol': ftol, 'maxiter': maxiter}
         )
-        
-        # 최적화된 파라미터로 노드 재구성
         return self._apply_all_tents_to_nodes(res.x)
 
-    def loss_function(self, params):
-        """
-        [조건 5] SAM 결과와 GT Mask의 차이 계산
-        params: [range1, peak1, range2, peak2, ...]
-        data['2d_point']
-        data['GT_3d_mask']
-
-        1. 2d point(1번 - main_window랑 연결) -> sam -> mask vs GT mask -> loss
-        2. {intermediate TF -> Rendering} -> 2d point -> sam -> mask vs GT mask -> loss
-        3. 수렴할 때까지 반복
-        """
-        print(params)
-        loss = np.random.random()
-        return loss
+    def loss_wrapper(self, params):
+        """Minimizer가 호출하는 함수"""
+        if self.external_loss_callback:
+            # 외부(Service)에서 정의한 복잡한 로직(렌더링->SAM->IoU) 실행
+            return self.external_loss_callback(params)
+        else:
+            # 기본 로직 (테스트용)
+            return np.random.random()
 
     def _apply_all_tents_to_nodes(self, optimized_params):
         """최적화된 파라미터 리스트를 다시 GUI용 [I, R, G, B, A] 노드 리스트로 변환"""
