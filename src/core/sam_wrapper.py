@@ -8,14 +8,19 @@ class SAMWrapper:
     def __init__(self):
         self.model = None
         self.processor = None
+        # [NEW] 텍스트 전용 모델/프로세서 추가
+        self.text_model = None
+        self.text_processor = None
+        
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.is_loaded = False
+        self.is_text_loaded = False  # [NEW] 텍스트 모델 로드 상태
 
     def load_model(self):
         if self.is_loaded:
             return
 
-        print(f"Loading SAM3 Model (device: {self.device})...", flush=True)
+        print(f"Loading SAM3 Tracker Model (device: {self.device})...", flush=True)
 
         try:
             from huggingface_hub import login
@@ -25,10 +30,31 @@ class SAMWrapper:
             self.model = Sam3TrackerModel.from_pretrained("facebook/sam3").to(self.device)
             self.processor = Sam3TrackerProcessor.from_pretrained("facebook/sam3")
             self.is_loaded = True
-            print("SAM3 Model Loaded Successfully.", flush=True)
+            print("SAM3 Tracker Model Loaded Successfully.", flush=True)
             
         except Exception as e:
-            print(f"Failed to load SAM3 model: {e}")
+            print(f"Failed to load SAM3 Tracker model: {e}")
+            raise e
+
+    def load_text_model(self):
+        """[NEW] 텍스트 전용 SAM3 모델 로드"""
+        if self.is_text_loaded:
+            return
+
+        print(f"Loading SAM3 Text Model (device: {self.device})...", flush=True)
+
+        try:
+            from huggingface_hub import login
+            login(token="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")
+            from transformers import Sam3Processor, Sam3Model
+            
+            self.text_model = Sam3Model.from_pretrained("facebook/sam3").to(self.device)
+            self.text_processor = Sam3Processor.from_pretrained("facebook/sam3")
+            self.is_text_loaded = True
+            print("SAM3 Text Model Loaded Successfully.", flush=True)
+            
+        except Exception as e:
+            print(f"Failed to load SAM3 Text model: {e}")
             raise e
 
     def predict(self, image_path, points, labels):
@@ -107,3 +133,73 @@ class SAMWrapper:
             gc.collect()
 
         return best_mask
+    
+    def predict_text(self, image_path, text_prompt):
+        """
+        [NEW] 텍스트 프롬프트 기반 예측 (Sam3Processor + Sam3Model 사용)
+        Args:
+            image_path (str): 이미지 경로
+            text_prompt (str): "kidney", "tumor" 등의 텍스트 프롬프트
+        """
+        if not self.is_text_loaded:
+            self.load_text_model()
+
+        final_mask = None
+        inputs = None
+        outputs = None
+        
+        try:
+            with Image.open(image_path) as f:
+                raw_image = f.convert("RGB")
+
+            print(f"Running Text Inference: '{text_prompt}'")
+            
+            # [핵심] Sam3Processor는 text 파라미터를 직접 지원
+            inputs = self.text_processor(
+                images=raw_image,  # 단일 이미지 (배치 차원 자동 추가됨)
+                text=text_prompt,  # 단일 텍스트 프롬프트
+                return_tensors="pt"
+            ).to(self.device)
+
+            with torch.no_grad():
+                outputs = self.text_model(**inputs)
+
+            # 후처리 (Post-process)
+            results = self.text_processor.post_process_instance_segmentation(
+                outputs,
+                threshold=0.5,
+                mask_threshold=0.5,
+                target_sizes=inputs.get("original_sizes").tolist()
+            )[0]  # 첫 번째 배치의 결과
+
+            # 결과 마스크 병합 (여러 객체가 찾아질 수 있음)
+            # results['masks'] shape: (N, H, W) -> Boolean
+            found_masks = results['masks'].cpu().numpy()
+            
+            if len(found_masks) > 0:
+                # 찾아진 모든 객체를 하나의 마스크로 합침 (Logical OR)
+                final_mask = np.any(found_masks, axis=0) 
+                print(f"Text SAM found {len(found_masks)} objects.")
+            else:
+                print("Text SAM found no objects.")
+                final_mask = None
+
+        except Exception as e:
+            print(f"Text Prediction Error: {e}")
+            import traceback
+            traceback.print_exc()
+            raise e
+        
+        finally:
+            # 메모리 정리
+            inputs = None
+            outputs = None
+            self._cleanup_memory()
+
+        return final_mask
+
+    def _cleanup_memory(self):
+        """메모리 정리 헬퍼 메서드"""
+        if self.device == "cuda":
+            torch.cuda.empty_cache()
+        gc.collect()

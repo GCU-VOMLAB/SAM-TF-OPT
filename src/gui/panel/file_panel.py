@@ -75,6 +75,9 @@ class FilePanel(BasePanel):
                     self.emit_status("Raw data load cancelled")
                     return
             
+            print(f"[Debug] Loading {file_path}")
+            print(f"[Debug] Raw Params: {raw_params}")
+
             # VolumeLoader로 로드
             self.volume_data, self.voxel_spacing = self.volume_loader.load(
                 file_path, raw_params

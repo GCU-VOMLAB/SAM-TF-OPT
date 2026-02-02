@@ -37,7 +37,7 @@ class VolumeLoader:
                 raise ValueError("Raw 파일 로딩에는 파라미터가 필요합니다.")
             loader.set_params(
                 shape=raw_params['shape'],
-                dtype_str=raw_params['dtype'],      # ⚠️ 'dtype' 키 확인
+                dtype_str=raw_params['dtype_str'],      # ⚠️ 'dtype' 키 확인
                 endian=raw_params['endian'],
                 voxel_spacing=raw_params['voxel_spacing']
             )

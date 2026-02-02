@@ -39,6 +39,7 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.sam_model = SAMService()
         self.sam_model.loaded.connect(lambda: print("SAM loaded"))
         self.sam_model.predicted.connect(self.on_mask)
+        self.sam_model.text_predicted.connect(self.on_text_mask)  # [NEW] 텍스트 SAM 결과 연결
         self.sam_model.error.connect(self.on_sam_error)
         self.sam_model.load_async()
 
@@ -125,6 +126,7 @@ class VolumeRenderingMainWindow(QMainWindow):
         
         self.optimization_panel.tf_update_requested.connect(self.tf_panel.apply_external_nodes)
         self.optimization_panel.run_optimization_requested.connect(self.start_optimization_process)
+        self.optimization_panel.run_text_sam_requested.connect(self.on_run_text_sam)  # [NEW] 텍스트 SAM 연결
 
         # 렌더러의 2D 피킹 시그널 연결
         if hasattr(self.rendering_panel.vtk_renderer, 'point_2d_picked'):
@@ -318,7 +320,7 @@ class VolumeRenderingMainWindow(QMainWindow):
                 # 시각적 확인을 위해 3D 마커 표시
                 self.rendering_panel.clear_3d_markers()
                 # #                     
-                # for p in world_points[::10]:  # 너무 많으면 렌더링 느려지므로 샘플링 // 전체 확인용 
+                # for p in results['picked_points'][::5]:  # 너무 많으면 렌더링 느려지므로 샘플링 // 전체 확인용 
                 #     self.rendering_panel.add_point_3d(p, "positive")                
                 # for p in results['picked_points']:  # 너무 많으면 렌더링 느려지므로 샘플링 // 전체 확인용 
                 #     self.rendering_panel.add_point_3d(p, "positive")
@@ -354,6 +356,124 @@ class VolumeRenderingMainWindow(QMainWindow):
     def on_sam_error(self, msg):
         print("SAM error:", msg)
 
+    def on_run_text_sam(self, text_prompt):
+        """텍스트 프롬프트 기반 SAM 실행"""
+        if not text_prompt:
+            QMessageBox.warning(self, "Warning", "텍스트 프롬프트를 입력해주세요.")
+            return
+        
+        self.statusBar().showMessage(f"Running Text SAM with prompt: '{text_prompt}'...")
+        QApplication.processEvents()
+        
+        self.rendering_panel.clear_3d_markers()
+
+        # 1. 현재 화면 캡처
+        image_path = self.rendering_panel.save_current_rendering(return_filename=True)
+        if not image_path:
+            self.statusBar().showMessage("Error: Failed to capture screenshot.")
+            return
+        
+        print(f"📸 Captured image: {image_path}")
+        print(f"🔤 Running Text SAM with prompt: '{text_prompt}'")
+        
+        # 2. SAM 텍스트 예측 비동기 호출
+        self.sam_model.predict_text_async(image_path, text_prompt)
+    
+    def on_text_mask(self, mask):
+        """텍스트 SAM 결과 처리"""
+        if mask is None:
+            self.statusBar().showMessage("Text SAM: No objects found.")
+            QMessageBox.information(self, "Result", "지정된 프롬프트에 해당하는 객체를 찾지 못했습니다.")
+            return
+        
+        print(f"✅ Text SAM mask received: shape={mask.shape}, dtype={mask.dtype}")
+        
+        # 마스크 표시
+        self.optimization_panel.set_image_from_binary_mask(mask)
+        
+        # 마스크 저장 (디버깅용)
+        save_dir = "./resources/text_sam_results/"
+        os.makedirs(save_dir, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        mask_path = os.path.join(save_dir, f"text_mask_{timestamp}.png")
+        
+        mask_img = Image.fromarray((mask * 255).astype(np.uint8))
+        mask_img.save(mask_path)
+        
+        self.statusBar().showMessage(f"Text SAM completed. Mask saved to: {mask_path}")
+        print(f"💾 Mask saved: {mask_path}")
+
+        try:
+            # 1. 좌표계 보정 (Screen Scaling)
+            h, w = mask.shape
+            sw, sh = self.rendering_panel.vtk_renderer.vtk_widget.GetRenderWindow().GetSize()
+            sx, sy = sw/w, sh/h
+
+            # 2. 마스크 영역 샘플링
+            y_idx, x_idx = np.where(mask > 0)
+            stride = 5 # 성능을 위해 샘플링
+            coords = np.column_stack((x_idx[::stride]*sx, (h - y_idx[::stride])*sy))
+
+            # 3. Feature Analysis 실행
+            analyzer = FeatureAnalyzer(
+                self.rendering_panel.vtk_renderer.renderer,
+                self.volume_data, self.voxel_spacing,
+                volume_actor=self.rendering_panel.vtk_renderer.standard_volume
+            )
+            
+            # 현재 TF의 Opacity LUT 획득
+            tf_lut = self.tf_panel.tf_widget.get_opacity_lut() 
+            
+            # ROI Voxel Profile 획득
+            results= analyzer.analyze_roi_profile(coords, tf_lut, peeling_depth=1, sample_mode="interval")
+            # - 'profiles': (N, M) 2D Array of intensity profiles (Zero-padded)
+            # - 'target_indices': (N,) Indices of the target point in each profile
+            # - 'picked_points': List of (x, y, z) world coordinates
+            # - 'picked_intensities': List of intensity values at picked points
+            # - 'target_range': (min, max) intensity range of targets
+            
+            #TODO: 아마도 post-processing이 필요할 수도 있음
+            #지금도 이빨같은거 하면 다른 영역이 선택되기도 함
+            if len(results.get('picked_intensities', [])) > 0:
+                # 시각적 확인을 위해 3D 마커 표시
+                self.rendering_panel.clear_3d_markers()
+                # #                     
+                # for p in world_points[::10]:  # 너무 많으면 렌더링 느려지므로 샘플링 // 전체 확인용 
+                #     self.rendering_panel.add_point_3d(p, "positive")                
+                # for p in results['picked_points'][::10]:  # 너무 많으면 렌더링 느려지므로 샘플링 // 전체 확인용 
+                #      self.rendering_panel.add_point_3d(p, "positive")
+
+                # 가운데 점 하나만 디버깅용 
+                # from src.gui.dialogs.verification_dialog import PointVerificationDialog
+                # indx = len(results.get('picked_points', []))//2
+                # print(f"해당 지점 3D 좌표: {results['picked_points'][indx]}, Intensity: {results['picked_intensities'][indx]:.1f}, Depth: {results['picked_depths'][indx]:.1f}")
+            
+                # self.rendering_panel.add_point_3d(results['picked_points'][indx], "positive")
+                # PointVerificationDialog(self.volume_data, results['picked_points'][indx], self.voxel_spacing, parent=self).exec()
+
+                # 4. 통계 기반 최적화 준비
+                target_val = np.median(results['picked_intensities'])
+                min_v = min(results['picked_intensities'])
+                max_v = max(results['picked_intensities'])
+                print(f"mean intensity value in ROI: {np.mean(results['picked_intensities']):.1f}")
+                print(f"📊 ROI Feature: Median Value={target_val:.1f}, Count={len(results['picked_intensities'])}")
+
+                analyzer_results = {
+                    'profiles': results['profiles'],
+                    'target_indices': results['target_indices'],
+                    'target_range': (min_v, max_v),
+                    'picked_points' : results['picked_points'],
+                    "current_tf_nodes": self.tf_panel.tf_widget.get_nodes(),
+                }
+                self.optimization_panel.set_text_analyzer_result(analyzer_results)
+
+        except Exception as e:
+            print(f"Feature Analysis Error: {e}")
+
+
+    def on_sam_error(self, msg):
+        print("SAM error:", msg)
+
     def start_optimization_process(self, params):
         """최적화 스레드 시작 준비 및 실행"""
         
@@ -361,24 +481,40 @@ class VolumeRenderingMainWindow(QMainWindow):
         analyzer_data = self.optimization_panel.last_analyzer_result
         if not analyzer_data: return
 
+        text_analyzer_data = self.optimization_panel.last_text_analyzer_result
+        if not analyzer_data: return
+
         picked_points = analyzer_data.get('picked_points', [])
+        text_picked_points = text_analyzer_data.get('picked_points',[])
+
         
         # 2. RenderingPanel에 Projection 요청 (Controller 역할)
         proj_data = self.rendering_panel.get_projection_data(picked_points)
-        
+        text_proj_data = self.rendering_panel.get_projection_data(text_picked_points)
+
         if not proj_data or not proj_data['projected_points']:
             QMessageBox.warning(self, "Error", "포인트 투영 실패")
             return
             
+        if not proj_data or not text_proj_data['projected_points']:
+            QMessageBox.warning(self, "Error", "포인트 투영 실패")
+            return
+        
         # 3. 데이터 패키징
         gt_mask = proj_data['binary_mask']
+        gt_text_mask = text_proj_data['binary_mask']
         projected_points_list = [p['pixel_pos'] for p in proj_data['projected_points']]
+        projected_text_point_list = [p['pixel_pos'] for p in text_proj_data['projected_points']]
 
         # select random single point for verification
         if len(projected_points_list) > 1:
             import random
             selected = random.choice(projected_points_list)
-            print(f"투영된 포인트 중 랜덤 선택: {selected}")
+            print(f"투영된 클릭 포인트 중 랜덤 선택: {selected}")
+
+        if len(projected_text_point_list) > 1:
+            text_selected = random.choice(projected_text_point_list)
+            print(f"투영된 텍스트 포인트 중 랜덤 선택: {selected}")
         
         # GT 마스크 확인용 UI 업데이트
         self.optimization_panel.set_image_from_binary_mask(gt_mask)
@@ -388,7 +524,7 @@ class VolumeRenderingMainWindow(QMainWindow):
         # Worker 내부에서 로드하도록 할 수 있습니다. 
         # 여기서는 편의상 sam_model._worker._sam 을 사용한다고 가정합니다.
         # (실제로는 SAMService에 get_wrapper() 메서드를 만드는게 좋습니다)
-        sam_wrapper = self.sam_model._worker._sam 
+        sam_wrapper = self.sam_model._worker._sam
 
         # 5. Optimizer 인스턴스 생성
         current_nodes = self.tf_panel.tf_widget.get_nodes()
@@ -400,8 +536,11 @@ class VolumeRenderingMainWindow(QMainWindow):
             optimizer, 
             sam_wrapper, 
             gt_mask, 
+            gt_text_mask,
             selected,
-            projected_points_list
+            projected_points_list,
+            text_selected,
+            projected_text_point_list
         )
         self.opt_worker.moveToThread(self.opt_thread)
 

@@ -3,7 +3,7 @@ import os
 import numpy as np
 from datetime import datetime
 from PyQt6.QtWidgets import (QHBoxLayout, QLabel, QPushButton, 
-                           QSlider, QButtonGroup, QFileDialog, QSizePolicy, QMessageBox, QDoubleSpinBox)
+                           QSlider, QButtonGroup, QFileDialog, QSizePolicy, QMessageBox, QDoubleSpinBox,QLineEdit)
 from PyQt6.QtCore import pyqtSignal, Qt
 from PyQt6.QtGui import QPixmap, QImage
 from src.gui.panel.base_panel import BasePanel
@@ -21,14 +21,18 @@ class OptimizationPanel(BasePanel):
     points_updated = pyqtSignal(list)
     run_optimization_requested = pyqtSignal(dict)
     
-    # [NEW] TF 변경 요청 시그널 (MainWindow -> TFPanel로 전달)
+    # TF 변경 요청 시그널 (MainWindow -> TFPanel로 전달)
     tf_update_requested = pyqtSignal(list)
+
+    # [NEW] 텍스트 프롬프트 요청 시그널 추가 (text_promt)
+    run_text_sam_requested = pyqtSignal(str)
 
     def __init__(self):
         self.is_set_mode = False
         self.current_point_type = "positive"
         self.picked_points = [] 
         self.last_analyzer_result = None
+        self.last_text_analyzer_result = None
         super().__init__("Optimization & SAM", collapsible=False)
 
     def setup_content(self):
@@ -151,6 +155,22 @@ class OptimizationPanel(BasePanel):
             
         self.content_layout.addWidget(save_group)
 
+        # [NEW] Text Promp UI 추가
+        text_group, text_layout = self.create_group_box("", "horizontal")
+        text_layout.setContentsMargins(10, 5, 10, 5)
+        
+        self.text_input = QLineEdit()
+        self.text_input.setPlaceholderText("Enter text prompt (e.g. 'kidney', 'tumor')")
+        self.text_input.setStyleSheet("QLineEdit { padding: 5px; border-radius: 4px; border: 1px solid #555; }")
+        
+        self.text_run_btn = QPushButton("Run Text SAM")
+        self.text_run_btn.setStyleSheet("QPushButton { background-color: #5c6bc0; color: white; font-weight: bold; padding: 5px; }")
+        
+        text_layout.addWidget(self.text_input, stretch=1)
+        text_layout.addWidget(self.text_run_btn)
+        
+        self.content_layout.addWidget(text_group)
+
         # 시그널 연결
         self.set_btn.toggled.connect(self.on_set_mode_toggled)
         self.pos_btn.clicked.connect(lambda: self.change_point_type("positive"))
@@ -161,6 +181,20 @@ class OptimizationPanel(BasePanel):
         self.save_btn.clicked.connect(self.save_points)
         self.load_btn.clicked.connect(self.load_points)
         self.check_btn.clicked.connect(lambda: self.check_sam.emit())
+
+        # [NEW] 시그널 연결
+        self.text_run_btn.clicked.connect(self.on_run_text_sam_clicked)
+
+    # 텍스트 SAM 버튼 클릭 핸들러
+    def on_run_text_sam_clicked(self):
+        """텍스트 SAM 실행 버튼 클릭 핸들러"""
+        text = self.text_input.text().strip()
+        if not text:
+            QMessageBox.warning(self, "Warning", "프롬프트 텍스트를 입력해주세요.")
+            return
+        
+        # MainWindow로 시그널 발송
+        self.run_text_sam_requested.emit(text)
 
     # --- 최적화 실행 로직 ---
     def on_run_optimization_clicked(self):
@@ -317,7 +351,13 @@ class OptimizationPanel(BasePanel):
         """MainWindow에서 SAM 실행 후 분석된 데이터를 저장"""
         self.last_analyzer_result = result
         self.run_btn.setEnabled(True)
-        print("✅ Analysis data received in OptimizationPanel.")
+        print("✅ Point Analysis data received in OptimizationPanel.")
+
+    def set_text_analyzer_result(self,result):
+        """MainWindow에서 SAM 실행 후 분석된 데이터를 저장"""
+        self.last_text_analyzer_result = result
+        self.run_btn.setEnabled(True)
+        print("✅ Text Analysis data received in OptimizationPanel.")
 
     # --- 기존 UI 핸들러들 ---
     def on_set_mode_toggled(self, checked):

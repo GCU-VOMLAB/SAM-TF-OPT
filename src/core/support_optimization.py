@@ -16,13 +16,18 @@ class OptimizationWorker(QObject):
     # 메인 스레드에게 "렌더링하고 이미지 경로 줘" 요청
     request_render_sync = pyqtSignal(list) # arg: new_tf_nodes
 
-    def __init__(self, optimizer, sam_wrapper, gt_mask, points_2d, projected_2d_points):
+    def __init__(self, optimizer, sam_wrapper, gt_mask, gt_text_mask,points_2d, projected_2d_points, text_points_2d, projected_text_2d_points):
         super().__init__()
         self.optimizer = optimizer
         self.sam = sam_wrapper
         self.gt_mask = gt_mask
+        self.gt_text_mask = gt_text_mask
         self.points_2d = points_2d  # SAM 입력용 포인트 [[x,y], ...]
         self.projected_2d_points = projected_2d_points
+
+        self.text_points_2d = text_points_2d
+        self.projected_text_2d_points = projected_text_2d_points
+        
         self.save_dir = "./resources/optimization_images/"
 
         if not os.path.exists(self.save_dir):
@@ -90,6 +95,10 @@ class OptimizationWorker(QObject):
             self.points_2d, 
             self.input_labels
         )
+        # text_pred_mask = self.sam.predict_text(
+        #     image_path,
+
+        # )
         # save predicted mask for debugging
         from datetime import datetime
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -111,44 +120,131 @@ class OptimizationWorker(QObject):
         self.sync_condition.wakeAll() # 워커 스레드 깨우기
         self.sync_mutex.unlock()
 
-    def _compute_geometric_loss(self, mask, points_2d):
+    # def _compute_geometric_loss(self, mask, points_2d):
+        # """
+        # [목표]
+        # 1. 모든 점을 포함해야 함 (Coverage)
+        # 2. 가능한 영역이 작아야 함 (Compactness)
+        # mask [H,W] shape
+        # points_2d tuple(list[[x,y],[x,y]]) shape
+        # """
+        # h, w = mask.shape
+        
+        # # --- 1. Coverage Loss (Recall) ---
+        # # 점이 마스크(True) 위에 없으면 강력한 페널티
+        # missed_points = 0
+        # total_points = len(points_2d)
+        
+        # for pt in points_2d:
+        #     x, y = int(pt[0]), int(pt[1])
+        #     x = min(max(0, x), w-1)
+        #     y = min(max(0, y), h-1)
+            
+        #     if mask[y, x] == 0: # 마스크가 덮지 못함
+        #         missed_points += 1
+        
+        # # 놓친 비율 (0.0 ~ 1.0)
+        # coverage_ratio = missed_points / total_points if total_points > 0 else 0
+        
+        # # --- 2. Compactness Loss (Size) ---
+        # # 전체 화면 대비 마스크 면적 비율 (0.0 ~ 1.0)
+        # mask_size_ratio = np.sum(mask) / (h * w)
+        
+        # # --- 가중치 설정 ---
+        # # Coverage는 절대적이어야 하므로 매우 큰 가중치 부여
+        # # Size는 Coverage가 만족된 상태에서 줄여나가도록 상대적으로 작은 가중치
+        
+        # w_coverage = 10.0  # 점을 놓치면 Loss 폭발
+        # w_size = 1.0       # 점을 다 잡았다면, 크기를 줄이는 방향으로 유도
+
+        # total_loss = (w_coverage * coverage_ratio) + (w_size * mask_size_ratio)
+        
+        # # 디버깅용 출력 (선택사항)
+        # # print(f"   [Details] Missed: {missed_points}/{total_points}, SizeRatio: {mask_size_ratio:.4f}")
+        
+        # return total_loss
+    
+    def _compute_geometric_loss(self, mask: np.ndarray, points_2d: list[tuple[int, int]]) -> dict:
+        from scipy.ndimage import distance_transform_edt
         """
-        [목표]
-        1. 모든 점을 포함해야 함 (Coverage)
-        2. 가능한 영역이 작아야 함 (Compactness)
+        3-component geometric loss for predicted 2D segmentation mask.
+
+        Args:
+            mask:       (H, W) binary mask, dtype bool or uint8 {0, 1}
+            points_2d:  list of (x, y) tuples — ground-truth 2D points rendered from 3D plane.
+
+        Returns:
+            dict with keys:
+                'total_loss'              : scalar total
+                'inclusion_penalty'       : distance-based penalty for out-of-mask points
+                'minimum_area_loss'       : normalized mask area
+                'boundary_distance_loss'  : penalty when points sit too close to mask edge
         """
         h, w = mask.shape
-        
-        # --- 1. Coverage Loss (Recall) ---
-        # 점이 마스크(True) 위에 없으면 강력한 페널티
-        missed_points = 0
-        total_points = len(points_2d)
-        
-        for pt in points_2d:
-            x, y = int(pt[0]), int(pt[1])
-            x = min(max(0, x), w-1)
-            y = min(max(0, y), h-1)
-            
-            if mask[y, x] == 0: # 마스크가 덮지 못함
-                missed_points += 1
-        
-        # 놓친 비율 (0.0 ~ 1.0)
-        coverage_ratio = missed_points / total_points if total_points > 0 else 0
-        
-        # --- 2. Compactness Loss (Size) ---
-        # 전체 화면 대비 마스크 면적 비율 (0.0 ~ 1.0)
-        mask_size_ratio = np.sum(mask) / (h * w)
-        
-        # --- 가중치 설정 ---
-        # Coverage는 절대적이어야 하므로 매우 큰 가중치 부여
-        # Size는 Coverage가 만족된 상태에서 줄여나가도록 상대적으로 작은 가중치
-        
-        w_coverage = 10.0  # 점을 놓치면 Loss 폭발
-        w_size = 1.0       # 점을 다 잡았다면, 크기를 줄이는 방향으로 유도
+        mask_bool = mask.astype(bool)
 
-        total_loss = (w_coverage * coverage_ratio) + (w_size * mask_size_ratio)
-        
-        # 디버깅용 출력 (선택사항)
-        # print(f"   [Details] Missed: {missed_points}/{total_points}, SizeRatio: {mask_size_ratio:.4f}")
-        
-        return total_loss
+        # ─── list[tuple] → 클램핑된 pixel index 배열로 변환 ────────────────
+        # px, py를 각각 1D array로 구성하여 이후 벡터 연산에 사용
+        px = np.clip(np.array([p[0] for p in points_2d], dtype=np.int32), 0, w - 1)  # (N,)
+        py = np.clip(np.array([p[1] for p in points_2d], dtype=np.int32), 0, h - 1)  # (N,)
+        N = len(points_2d)
+
+        # ──────────────────────────────────────────────────────────────────
+        # 1. INCLUSION PENALTY
+        # ──────────────────────────────────────────────────────────────────
+        dist_to_mask = distance_transform_edt(~mask_bool)        # (H, W), 마스크 내부 = 0
+        point_distances = dist_to_mask[py, px]                   # (N,)
+
+        diagonal = np.sqrt(h ** 2 + w ** 2)
+        normalized_distances = point_distances / diagonal        # (N,), 0 ~ 1
+
+        inclusion_penalty = np.mean(normalized_distances)        # scalar
+
+        # ──────────────────────────────────────────────────────────────────
+        # 2. MINIMUM AREA LOSS
+        # ──────────────────────────────────────────────────────────────────
+        mask_area_ratio = np.sum(mask_bool) / (h * w)           # (0 ~ 1)
+
+        inside_mask = mask_bool[py, px]                          # (N,) bool
+        inclusion_rate = np.mean(inside_mask)                    # 1.0이면 모든 점 포함
+
+        minimum_area_loss = inclusion_rate * mask_area_ratio     # scalar
+
+        # ──────────────────────────────────────────────────────────────────
+        # 3. BOUNDARY DISTANCE LOSS
+        # ──────────────────────────────────────────────────────────────────
+        dist_to_boundary_inside = distance_transform_edt(mask_bool)  # (H, W)
+
+        margin_radius = 0.02 * min(h, w)
+
+        point_boundary_dist = dist_to_boundary_inside[py, px]    # (N,)
+
+        boundary_penalty_per_point = np.maximum(
+            0.0,
+            (margin_radius - point_boundary_dist) / margin_radius
+        )                                                        # (N,)
+
+        # 외부 점은 boundary loss에서 제외
+        boundary_penalty_per_point = boundary_penalty_per_point * inside_mask
+
+        boundary_distance_loss = np.mean(boundary_penalty_per_point)  # scalar
+
+        # ──────────────────────────────────────────────────────────────────
+        # TOTAL LOSS
+        # ──────────────────────────────────────────────────────────────────
+        w_inclusion  = 10.0
+        w_boundary   = 5.0
+        w_area       = 1.0
+
+        total_loss = (
+            w_inclusion * inclusion_penalty
+            + w_boundary * boundary_distance_loss
+            + w_area    * minimum_area_loss
+        )
+
+        return {
+            'total_loss':             total_loss,
+            'inclusion_penalty':      inclusion_penalty,
+            'minimum_area_loss':      minimum_area_loss,
+            'boundary_distance_loss': boundary_distance_loss,
+        }
