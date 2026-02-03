@@ -1,5 +1,6 @@
 import numpy as np
 from scipy.optimize import minimize
+import cma
 
 class TFOptimizer:
     def __init__(self, analyzer_data, current_tf_nodes):

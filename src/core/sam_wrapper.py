@@ -23,17 +23,48 @@ class SAMWrapper:
         print(f"Loading SAM3 Tracker Model (device: {self.device})...", flush=True)
 
         try:
-            from huggingface_hub import login
-            login(token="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")
+            import os
             from transformers import Sam3TrackerProcessor, Sam3TrackerModel
             
-            self.model = Sam3TrackerModel.from_pretrained("facebook/sam3").to(self.device)
-            self.processor = Sam3TrackerProcessor.from_pretrained("facebook/sam3")
+            model_name = "facebook/sam3"
+            
+            # ✅ 1단계: 로컬 캐시 확인
+            try:
+                print("🔍 Checking local cache...")
+                self.model = Sam3TrackerModel.from_pretrained(
+                    model_name,
+                    local_files_only=True
+                ).to(self.device)
+                self.processor = Sam3TrackerProcessor.from_pretrained(
+                    model_name,
+                    local_files_only=True
+                )
+                print("✅ SAM3 Model loaded from cache!", flush=True)
+                
+            except Exception as cache_error:
+                # ✅ 2단계: 캐시 없으면 다운로드
+                print("📦 Cache not found. Downloading model (this may take a few minutes)...")
+                print(f"   Cache error: {cache_error}")
+                
+                # 타임아웃 및 재시도 설정
+                os.environ['HF_HUB_DOWNLOAD_TIMEOUT'] = '300'
+                
+                self.model = Sam3TrackerModel.from_pretrained(
+                    model_name,
+                    resume_download=True
+                ).to(self.device)
+                self.processor = Sam3TrackerProcessor.from_pretrained(
+                    model_name,
+                    resume_download=True
+                )
+                print("✅ SAM3 Model downloaded and loaded successfully!", flush=True)
+            
             self.is_loaded = True
-            print("SAM3 Tracker Model Loaded Successfully.", flush=True)
             
         except Exception as e:
-            print(f"Failed to load SAM3 Tracker model: {e}")
+            print(f"❌ Failed to load SAM3 Tracker model: {e}")
+            import traceback
+            traceback.print_exc()
             raise e
 
     def load_text_model(self):
@@ -44,17 +75,48 @@ class SAMWrapper:
         print(f"Loading SAM3 Text Model (device: {self.device})...", flush=True)
 
         try:
-            from huggingface_hub import login
-            login(token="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")
+            import os
             from transformers import Sam3Processor, Sam3Model
             
-            self.text_model = Sam3Model.from_pretrained("facebook/sam3").to(self.device)
-            self.text_processor = Sam3Processor.from_pretrained("facebook/sam3")
+            model_name = "facebook/sam3"
+            
+            # ✅ 1단계: 로컬 캐시 확인
+            try:
+                print("🔍 Checking local cache for text model...")
+                self.text_model = Sam3Model.from_pretrained(
+                    model_name,
+                    local_files_only=True
+                ).to(self.device)
+                self.text_processor = Sam3Processor.from_pretrained(
+                    model_name,
+                    local_files_only=True
+                )
+                print("✅ SAM3 Text Model loaded from cache!", flush=True)
+                
+            except Exception as cache_error:
+                # ✅ 2단계: 캐시 없으면 다운로드
+                print("📦 Cache not found. Downloading text model...")
+                print(f"   Cache error: {cache_error}")
+                
+                # 타임아웃 설정
+                os.environ['HF_HUB_DOWNLOAD_TIMEOUT'] = '300'
+                
+                self.text_model = Sam3Model.from_pretrained(
+                    model_name,
+                    resume_download=True
+                ).to(self.device)
+                self.text_processor = Sam3Processor.from_pretrained(
+                    model_name,
+                    resume_download=True
+                )
+                print("✅ SAM3 Text Model downloaded and loaded successfully!", flush=True)
+            
             self.is_text_loaded = True
-            print("SAM3 Text Model Loaded Successfully.", flush=True)
             
         except Exception as e:
-            print(f"Failed to load SAM3 Text model: {e}")
+            print(f"❌ Failed to load SAM3 Text model: {e}")
+            import traceback
+            traceback.print_exc()
             raise e
 
     def predict(self, image_path, points, labels):
@@ -74,8 +136,6 @@ class SAMWrapper:
         try:
             with Image.open(image_path) as f:
                 raw_image = f.convert("RGB")
-                # 이미지 사이즈 확인 (필요 시 디버깅용)
-                # width, height = raw_image.size
 
             # [핵심 수정] 
             # SAM3 Processor는 엄격한 4레벨 중첩 리스트를 요구합니다: 

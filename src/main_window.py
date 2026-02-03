@@ -482,29 +482,30 @@ class VolumeRenderingMainWindow(QMainWindow):
         if not analyzer_data: return
 
         text_analyzer_data = self.optimization_panel.last_text_analyzer_result
-        if not analyzer_data: return
 
+        # ⭐ 3D world coordinates (초기 picks)
         picked_points = analyzer_data.get('picked_points', [])
-        text_picked_points = text_analyzer_data.get('picked_points',[])
+        text_picked_points = text_analyzer_data.get('picked_points', []) if text_analyzer_data else []  # ⭐ 이미 수정됨
 
         
         # 2. RenderingPanel에 Projection 요청 (Controller 역할)
         proj_data = self.rendering_panel.get_projection_data(picked_points)
-        text_proj_data = self.rendering_panel.get_projection_data(text_picked_points)
+        text_proj_data = self.rendering_panel.get_projection_data(text_picked_points) if text_picked_points else None
 
         if not proj_data or not proj_data['projected_points']:
             QMessageBox.warning(self, "Error", "포인트 투영 실패")
             return
             
-        if not proj_data or not text_proj_data['projected_points']:
-            QMessageBox.warning(self, "Error", "포인트 투영 실패")
-            return
+        if text_picked_points:
+            text_proj_data = self.rendering_panel.get_projection_data(text_picked_points)
+        else:
+            text_proj_data = None
         
         # 3. 데이터 패키징
         gt_mask = proj_data['binary_mask']
-        gt_text_mask = text_proj_data['binary_mask']
+        gt_text_mask = text_proj_data['binary_mask'] if text_proj_data else None  # ⭐ 수정
         projected_points_list = [p['pixel_pos'] for p in proj_data['projected_points']]
-        projected_text_point_list = [p['pixel_pos'] for p in text_proj_data['projected_points']]
+        projected_text_point_list = [p['pixel_pos'] for p in text_proj_data['projected_points']] if text_proj_data else []  # ⭐ 수정
 
         # select random single point for verification
         if len(projected_points_list) > 1:
@@ -512,9 +513,12 @@ class VolumeRenderingMainWindow(QMainWindow):
             selected = random.choice(projected_points_list)
             print(f"투영된 클릭 포인트 중 랜덤 선택: {selected}")
 
-        if len(projected_text_point_list) > 1:
+        # ⭐ text는 있을 때만 선택
+        if projected_text_point_list and len(projected_text_point_list) > 1:
             text_selected = random.choice(projected_text_point_list)
-            print(f"투영된 텍스트 포인트 중 랜덤 선택: {selected}")
+            print(f"투영된 텍스트 포인트 중 랜덤 선택: {text_selected}")
+        else:
+            text_selected = projected_text_point_list[0] if projected_text_point_list else None
         
         # GT 마스크 확인용 UI 업데이트
         self.optimization_panel.set_image_from_binary_mask(gt_mask)
@@ -539,6 +543,7 @@ class VolumeRenderingMainWindow(QMainWindow):
             gt_text_mask,
             selected,
             projected_points_list,
+            picked_points,
             text_selected,
             projected_text_point_list
         )
@@ -550,6 +555,19 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.opt_worker.finished.connect(self.opt_worker.deleteLater)
         self.opt_thread.finished.connect(self.opt_thread.deleteLater)
         
+        self.opt_worker.renderer_ref = self.rendering_panel.vtk_renderer
+
+        
+        # ⭐ Feature Analyzer 전달 (visibility check용)
+        if hasattr(self, 'volume_data') and self.volume_data is not None:
+            from src.core.feature_analyzer import FeatureAnalyzer
+            self.opt_worker.feature_analyzer = FeatureAnalyzer(
+                self.rendering_panel.vtk_renderer.renderer,
+                self.volume_data,
+                self.voxel_spacing,
+                volume_actor=self.rendering_panel.vtk_renderer.standard_volume
+            )
+            
         # [핵심] 동기화 렌더링 요청 처리
         self.opt_worker.request_render_sync.connect(self.handle_sync_render_request)
         

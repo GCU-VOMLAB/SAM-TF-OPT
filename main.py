@@ -3,47 +3,28 @@ import os
 
 os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
-os.environ["JOBLIB_START_METHOD"] = "forkserver" # 선택사항
+
+# ✅ Windows 호환성 개선
+if sys.platform == "win32":
+    # Windows는 forkserver를 지원하지 않음
+    os.environ["JOBLIB_START_METHOD"] = "loky"
+else:
+    os.environ["JOBLIB_START_METHOD"] = "forkserver"
 
 # 기존 VTK 설정
 os.environ['LIBGL_ALWAYS_SOFTWARE'] = '1'
 os.environ['MESA_GL_VERSION_OVERRIDE'] = '3.2'
 os.environ['VTK_USE_OSMESA'] = '1'
 
-from huggingface_hub import hf_hub_download
-def check_and_download_model():
-    """huggingface_hub를 사용하여 모델 다운로드 (인증 포함)"""
-    repo_id = "facebook/sam3"  # 저장소 이름
-    filename = "sam3.pt"        # 파일 이름
-    target_dir = os.path.join("src", "pt")
-    target_path = os.path.join(target_dir, filename)
-
-    hf_token = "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" 
-
-    if not os.path.exists(target_path):
-        print(f"🚀 모델 다운로드를 시작합니다...")
-        try:
-            downloaded_path = hf_hub_download(
-                repo_id=repo_id,
-                filename=filename,
-                token=hf_token,
-                local_dir=target_dir
-            )
-            print(f"✅ 다운로드 완료: {downloaded_path}")
-        except Exception as e:
-            print(f"❌ 다운로드 실패: {e}")
-            print("💡 팁: 토큰이 정확한지, 혹은 모델 페이지에서 접근 권한 동의를 했는지 확인하세요.")
-    else:
-        print(f"✅ 모델 파일 확인됨: {target_path}")
-
 def main():
     clear_python_cache()
     
-    # ⭐ 추가: UI가 뜨기 전 모델 파일 확인 및 다운로드
-    # check_and_download_model()
+    # ⭐ SAM3 모델은 SAMWrapper에서 자동으로 캐시 확인 및 다운로드 처리
+    # 별도의 check_and_download_model() 함수 호출 불필요
     
     """메인 함수"""
     os.environ['TORCH_CUDA_ARCH_LIST'] = '8.6'
+    
     # PyQt6 애플리케이션 생성
     from PyQt6.QtWidgets import QApplication
     from PyQt6.QtCore import Qt

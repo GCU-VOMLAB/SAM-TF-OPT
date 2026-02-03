@@ -198,3 +198,167 @@ class FeatureAnalyzer:
         t1, t2 = (bmin - o) * inv_d, (bmax - o) * inv_d
         tmin, tmax = np.max(np.minimum(t1, t2)), np.min(np.maximum(t1, t2))
         return (max(0, tmin), tmax) if tmax > tmin and tmax > 0 else (None, None)
+    
+
+    def check_point_visibility_ori(self, world_point, camera_position, tf_lut, opacity_threshold=0.95):
+        """
+        3D point가 현재 카메라에서 보이는지 ray-casting으로 확인
+        
+        Args:
+            world_point: (x, y, z) world coordinates
+            camera_position: (x, y, z) camera world position
+            tf_lut: Opacity lookup table (256,)
+            opacity_threshold: 누적 opacity 임계값 (default: 0.95)
+            
+        Returns:
+            bool: True if visible, False if occluded
+        """
+        # 1. Ray 방향 계산
+        ray_origin = np.array(camera_position)
+        ray_target = np.array(world_point)
+        ray_direction = ray_target - ray_origin
+        ray_length = np.linalg.norm(ray_direction)
+        
+        if ray_length < 1e-6:
+            return True  # 카메라와 점이 거의 같은 위치
+        
+        ray_direction = ray_direction / ray_length
+        
+        # 2. Ray 샘플링
+        step_size = min(self.spacing) * 0.5  # Volume의 최소 spacing
+        num_steps = int(ray_length / step_size)
+        
+        if num_steps == 0:
+            return True
+        
+        # 3. Opacity 누적
+        accumulated_opacity = 0.0
+        
+        for i in range(num_steps):
+            t = i * step_size
+            sample_pos = ray_origin + t * ray_direction
+            
+            # Model space로 변환 (actor transform 적용)
+            if self.actor:
+                mat = vtk.vtkMatrix4x4()
+                vtk.vtkMatrix4x4.Invert(self.actor.GetMatrix(), mat)
+                p4 = mat.MultiplyPoint([sample_pos[0], sample_pos[1], sample_pos[2], 1.0])
+                sample_pos = np.array(p4[:3]) / p4[3]
+            
+            # Voxel 좌표로 변환
+            voxel_pos = sample_pos / self.spacing
+            
+            # 범위 체크
+            if not (0 <= voxel_pos[0] < self.dims[0] and
+                    0 <= voxel_pos[1] < self.dims[1] and
+                    0 <= voxel_pos[2] < self.dims[2]):
+                continue
+            
+            # Intensity 샘플링
+            from scipy.ndimage import map_coordinates
+            intensity = map_coordinates(
+                self.volume_data,
+                voxel_pos.reshape(3, 1),
+                order=1,
+                mode='constant',
+                cval=0
+            )[0]
+            
+            # Opacity 계산
+            v_min, v_max = self.volume_data.min(), self.volume_data.max()
+            norm_intensity = (intensity - v_min) / (v_max - v_min + 1e-8)
+            lut_index = int(np.clip(norm_intensity * 255, 0, 255))
+            alpha = tf_lut[lut_index]
+            
+            # Front-to-back compositing
+            accumulated_opacity += alpha * (1.0 - accumulated_opacity)
+            
+            # 임계값 초과 시 가려짐
+            if accumulated_opacity > opacity_threshold:
+                return False, accumulated_opacity
+        
+        return True, accumulated_opacity  # Ray 끝까지 투명함 → 보임
+    
+
+
+    def check_point_visibility(self, world_point, camera_position, tf_lut, opacity_threshold=0.95):
+        """
+        3D point가 현재 카메라에서 보이는지 ray-casting으로 확인 (벡터화 버전)
+        
+        Args:
+            world_point: (x, y, z) world coordinates
+            camera_position: (x, y, z) camera world position
+            tf_lut: Opacity lookup table (256,)
+            opacity_threshold: 누적 opacity 임계값 (default: 0.95)
+            
+        Returns:
+            (bool, float): (가시성 여부, 누적 opacity)
+        """
+        # 1. Ray 방향 계산
+        ray_origin = np.array(camera_position)
+        ray_target = np.array(world_point)
+        ray_direction = ray_target - ray_origin
+        ray_length = np.linalg.norm(ray_direction)
+        
+        if ray_length < 1e-6:
+            return True, 0.0
+        
+        ray_direction = ray_direction / ray_length
+        
+        # 2. ⭐ 벡터화: 모든 샘플 포인트를 한 번에 생성
+        step_size = min(self.spacing) * 0.5  # Step size 증가 (속도 향상)
+        num_steps = int(ray_length / step_size)
+        t_values = np.arange(num_steps) * step_size # linspace 대신 arange 사용
+        sample_positions = ray_origin[:, None] + ray_direction[:, None] * t_values  # (3, N)
+        
+        # 3. Model space 변환 (actor가 있을 경우)
+        if self.actor:
+            mat = vtk.vtkMatrix4x4()
+            vtk.vtkMatrix4x4.Invert(self.actor.GetMatrix(), mat)
+            
+            # 벡터화된 변환
+            transformed = []
+            for i in range(num_steps):
+                p = sample_positions[:, i]
+                p4 = mat.MultiplyPoint([p[0], p[1], p[2], 1.0])
+                transformed.append(np.array(p4[:3]) / p4[3])
+            sample_positions = np.array(transformed).T  # (3, N)
+        
+        # 4. Voxel 좌표로 변환
+        voxel_positions = sample_positions / self.spacing[:, None]  # (3, N)
+        
+        # 5. 범위 체크 마스크
+        valid_mask = (
+            (voxel_positions[0] >= 0) & (voxel_positions[0] < self.dims[0]) &
+            (voxel_positions[1] >= 0) & (voxel_positions[1] < self.dims[1]) &
+            (voxel_positions[2] >= 0) & (voxel_positions[2] < self.dims[2])
+        )
+        
+        if not valid_mask.any():
+            return True, 0.0
+        
+        # 6. ⭐ 한 번에 모든 intensity 샘플링
+        intensities = map_coordinates(
+            self.volume_data,
+            voxel_positions,
+            order=1,
+            mode='constant',
+            cval=0
+        )
+        
+        # 7. Opacity 계산 (벡터화)
+        v_min, v_max = self.volume_data.min(), self.volume_data.max()
+        norm_intensities = (intensities - v_min) / (v_max - v_min + 1e-8)
+        lut_indices = np.clip((norm_intensities * 255).astype(int), 0, 255)
+        alphas = tf_lut[lut_indices]
+        
+        # 8. Front-to-back compositing (이 부분은 순차적이어야 함)
+        valid_alphas = alphas[valid_mask] # 범위 안에 있는 voxel의 opacity만 추출
+
+        accumulated_opacity = 0.0
+        for alpha in valid_alphas:
+            accumulated_opacity += alpha * (1.0 - accumulated_opacity)
+            if accumulated_opacity > opacity_threshold:
+                return False, accumulated_opacity
+        
+        return True, accumulated_opacity
