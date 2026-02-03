@@ -547,6 +547,61 @@ class VolumeRenderingMainWindow(QMainWindow):
             text_selected,
             projected_text_point_list
         )
+        
+        # ⭐⭐⭐ [핵심 수정] PyTorch 옵션 적용 ⭐⭐⭐
+        use_pytorch = params.get('use_pytorch', False)
+        if use_pytorch:
+            # Volume 데이터 준비
+            volume_data = self.volume_data
+            spacing = self.voxel_spacing
+            initial_nodes = self.tf_panel.tf_widget.get_nodes()
+            
+            # Camera 정보 가져오기
+            camera = self.rendering_panel.vtk_renderer.renderer.GetActiveCamera()
+            camera_info = {
+                'position': camera.GetPosition(),
+                'focal_point': camera.GetFocalPoint(),
+                'view_up': camera.GetViewUp(),
+                'view_angle': camera.GetViewAngle()
+            }
+            
+            # ⭐ Feature Analyzer 준비 (visibility check용)
+            feature_analyzer = None
+            if hasattr(self, 'volume_data') and self.volume_data is not None:
+                from src.core.feature_analyzer import FeatureAnalyzer
+                feature_analyzer = FeatureAnalyzer(
+                    self.rendering_panel.vtk_renderer.renderer,
+                    self.volume_data,
+                    self.voxel_spacing,
+                    volume_actor=self.rendering_panel.vtk_renderer.standard_volume
+                )
+
+            use_vtk_rendering = True  # 고해상도 + 색상 일치를 위해 True 권장
+            # ⭐⭐⭐ VTK 해상도 가져오기 ⭐⭐⭐
+            render_window = self.rendering_panel.vtk_renderer.vtk_widget.GetRenderWindow()
+            vtk_width, vtk_height = render_window.GetSize()
+            vtk_resolution = (vtk_width, vtk_height)
+            # PyTorch optimizer 초기화
+            try:
+                # ⭐⭐⭐ [변경점 1] 3D points를 직접 전달!
+                self.opt_worker.set_pytorch_optimizer(
+                    volume_data=volume_data,
+                    spacing=spacing,
+                    initial_nodes=initial_nodes,
+                    camera_info=camera_info,
+                    feature_analyzer=feature_analyzer,  # ⭐ Ray-casting analyzer 전달
+                    use_vtk_rendering=use_vtk_rendering,
+                    vtk_resolution=vtk_resolution
+                )
+                self.opt_worker.use_pytorch = True
+                print("✅ PyTorch optimizer initialized with 3D points")
+            except Exception as e:
+                print(f"❌ PyTorch initialization failed: {e}")
+                import traceback
+                traceback.print_exc()
+                QMessageBox.warning(self, "Warning", f"PyTorch 초기화 실패. Nelder-Mead로 대체합니다.\n{e}")
+                self.opt_worker.use_pytorch = False
+
         self.opt_worker.moveToThread(self.opt_thread)
 
         # 시그널 연결
@@ -556,7 +611,6 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.opt_thread.finished.connect(self.opt_thread.deleteLater)
         
         self.opt_worker.renderer_ref = self.rendering_panel.vtk_renderer
-
         
         # ⭐ Feature Analyzer 전달 (visibility check용)
         if hasattr(self, 'volume_data') and self.volume_data is not None:

@@ -42,6 +42,41 @@ class OptimizationWorker(QObject):
 
         self.converged = False
 
+        # ⭐ 이 두 줄 추가
+        self.use_pytorch = False
+        self.pytorch_optimizer = None
+
+
+    def set_pytorch_optimizer(self, volume_data, spacing, initial_nodes, camera_info, 
+                              feature_analyzer=None, use_vtk_rendering=True, vtk_resolution=None):
+        """
+        ⭐ PyTorch Optimizer 설정 (3D points 직접 전달)
+        
+        Args:
+            volume_data: numpy array (X, Y, Z)
+            spacing: tuple (sx, sy, sz)
+            initial_nodes: list of [intensity, R, G, B, A]
+            camera_info: dict with camera parameters
+            feature_analyzer: VolumeFeatureAnalyzer instance (optional)
+        """
+        from src.core.diff_optimizer import DiffOptimizer
+        import torch
+        
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        
+        # ⭐ 3D points를 직접 전달 (2D projection 결과 아님!)
+        self.pytorch_optimizer = DiffOptimizer(
+            volume_data=volume_data,
+            spacing=spacing,
+            initial_nodes=initial_nodes,
+            camera_info=camera_info,
+            sam_wrapper=self.sam,
+            projection_points_3d=self.initial_3d_points,  # ⭐ 3D coordinates!
+            device=device,
+            feature_analyzer=feature_analyzer,  # ⭐ Ray-casting을 위한 analyzer
+            use_vtk_rendering=use_vtk_rendering,
+            vtk_resolution=vtk_resolution
+        )
 
     def sample_representative_points(self, points_2d, k=5):
         """
@@ -161,21 +196,72 @@ class OptimizationWorker(QObject):
 
     def run(self):
         try:
-            print("🧵 Optimization Worker Started")
-            
-            # Optimizer 실행 (콜백으로 self.calculate_step_loss 전달)
-            final_nodes = self.optimizer.optimize(
-                loss_callback=self.calculate_step_loss
-            )
+            if self.use_pytorch and self.pytorch_optimizer:
+                final_nodes = self._run_pytorch_optimization()
+            else:
+                final_nodes = self._run_nelder_mead_optimization()
             
             self.result_ready.emit(final_nodes)
-            
         except Exception as e:
             import traceback
             traceback.print_exc()
             self.error_occurred.emit(str(e))
         finally:
             self.finished.emit()
+
+    def _run_nelder_mead_optimization(self):
+        """기존 Nelder-Mead 최적화 (시그널은 run()에서 처리)"""
+        return self.optimizer.optimize(loss_callback=self.calculate_step_loss)
+
+
+    def _run_pytorch_optimization(self):
+        """
+        PyTorch 최적화 실행 (VTK 렌더링 동기화 지원)
+        """
+        num_iterations = 50
+        
+        for i in range(num_iterations):
+            # ⭐⭐⭐ [핵심] VTK 렌더링 사용 시 이미지 먼저 요청 ⭐⭐⭐
+            if self.pytorch_optimizer.use_vtk_rendering:
+                current_nodes = self.pytorch_optimizer.get_current_nodes()
+                
+                # VTK 렌더링 요청 (동기화)
+                self.sync_mutex.lock()
+                self.latest_image_path = None
+                self.request_render_sync.emit(current_nodes)
+                is_signaled = self.sync_condition.wait(self.sync_mutex, 5000)  # 5초 대기
+                image_path = self.latest_image_path
+                self.sync_mutex.unlock()
+                
+                if not is_signaled or not image_path:
+                    print(f"⚠️ VTK rendering timeout at iteration {i+1}")
+                    continue
+                
+                # ⭐ VTK 이미지를 optimizer에 주입
+                self.pytorch_optimizer.set_external_image(image_path)
+            
+            # Optimization step 실행
+            result = self.pytorch_optimizer.optimize_step()
+            
+            # 렌더링 대기 중이면 스킵
+            if result.get('waiting_for_render', False):
+                print(f"⏳ Waiting for VTK rendering at iteration {i+1}...")
+                continue
+            
+            print(f"[PyTorch] Iteration {i+1}/{num_iterations}: Loss={result['loss']:.4f}")
+            
+            # ⭐ Converged 체크
+            if result.get('converged', False):
+                print(f"✅ Early stopping at iteration {i+1}")
+                break
+            
+            # 10번마다 중간 렌더링 업데이트 (선택사항)
+            if (i + 1) % 10 == 0 and not self.pytorch_optimizer.use_vtk_rendering:
+                self.request_render_sync.emit(result['nodes'])
+        
+        
+        return self.pytorch_optimizer.get_best_nodes()
+
 
 
     def calculate_step_loss(self, params):

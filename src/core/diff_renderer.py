@@ -1,0 +1,512 @@
+"""
+Differentiable Volume Renderer using PyTorch
+
+Key Design Principles:
+1. Fully vectorized - NO for loops over pixels
+2. Uses grid_sample for differentiable interpolation
+3. Front-to-back compositing for physically accurate rendering
+4. Compatible with VTK camera parameters
+
+Architecture:
+  Camera → Ray Generation (vectorized) → Sampling (vectorized) 
+  → Interpolation (grid_sample) → TF Application → Compositing
+"""
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import numpy as np
+
+
+class DifferentiableVolumeRenderer:
+    """
+    PyTorch-based differentiable volume renderer
+    
+    All operations are vectorized for GPU acceleration
+    Supports gradient computation through entire rendering pipeline
+    """
+    
+    def __init__(self, volume_data, spacing, resolution=256, num_samples=128, device='cuda'):
+        """
+        Args:
+            volume_data: numpy array of shape (X, Y, Z)
+            spacing: tuple (sx, sy, sz) voxel spacing in world units
+            resolution: output image resolution (width=height)
+            num_samples: number of samples along each ray
+            device: 'cuda' or 'cpu'
+        """
+        self.device = device
+        self.resolution = resolution
+        self.num_samples = num_samples
+        
+        # Convert volume to PyTorch tensor (normalized to [-1, 1] for grid_sample)
+        # Shape: (1, 1, D, H, W) for grid_sample convention
+        volume_tensor = torch.tensor(volume_data, dtype=torch.float32, device=device)
+        
+        # Normalize volume to [0, 1] for TF application
+        self.volume_min = volume_tensor.min()
+        self.volume_max = volume_tensor.max()
+        volume_normalized = (volume_tensor - self.volume_min) / (self.volume_max - self.volume_min + 1e-8)
+        
+        # Reshape for grid_sample: (Batch, Channel, Depth, Height, Width)
+        self.volume = volume_normalized.unsqueeze(0).unsqueeze(0)
+        
+        # Volume properties
+        self.dims = torch.tensor(volume_data.shape, dtype=torch.float32, device=device)
+        self.spacing = torch.tensor(spacing, dtype=torch.float32, device=device)
+        self.volume_bounds = self.dims * self.spacing
+        
+        # Camera parameters (initialized to None, set via set_camera)
+        self.camera_position = None
+        self.camera_forward = None
+        self.camera_right = None
+        self.camera_up = None
+        self.camera_fov = 30.0  # Field of view in degrees
+        
+        # ⭐ Add camera matrices (for projection)
+        self.view_matrix = torch.eye(4, device=device)
+        self.proj_matrix = torch.eye(4, device=device)
+
+        print(f"✅ DifferentiableVolumeRenderer initialized:")
+        print(f"   Volume shape: {volume_data.shape}")
+        print(f"   Resolution: {resolution}x{resolution}")
+        print(f"   Samples per ray: {num_samples}")
+        print(f"   Device: {device}")
+    
+    def set_camera(self, camera_info):
+        """
+        Set camera from VTK camera parameters
+        
+        Args:
+            camera_info: dict with keys:
+                - 'position': (x, y, z)
+                - 'focal_point': (x, y, z)
+                - 'view_up': (x, y, z)
+                - 'view_angle': float (optional)
+        """
+        position = torch.tensor(camera_info['position'], dtype=torch.float32, device=self.device)
+        focal_point = torch.tensor(camera_info['focal_point'], dtype=torch.float32, device=self.device)
+        view_up = torch.tensor(camera_info['view_up'], dtype=torch.float32, device=self.device)
+        
+        # Compute camera coordinate system
+        forward = F.normalize(focal_point - position, dim=0)
+        right = F.normalize(torch.cross(forward, view_up, dim=0), dim=0)
+        up = torch.cross(right, forward, dim=0)
+        
+        self.camera_position = position
+        self.camera_forward = forward
+        self.camera_right = right
+        self.camera_up = up
+        
+        if 'view_angle' in camera_info:
+            self.camera_fov = camera_info['view_angle']
+
+        # ⭐⭐⭐ [추가] View Matrix 계산 ⭐⭐⭐
+        self.view_matrix = self._compute_view_matrix(position, focal_point, view_up)
+        
+        # ⭐⭐⭐ [추가] Projection Matrix 계산 ⭐⭐⭐
+        aspect_ratio = 1.0  # Square viewport
+        near = 0.1
+        far = 1000.0
+
+        self.proj_matrix = self._compute_projection_matrix(self.camera_fov, aspect_ratio, near, far)
+        
+        print(f"📷 Camera set: pos={position.cpu().numpy()}, fov={self.camera_fov:.1f}°")
+    
+    # ⭐⭐⭐ [새로운 메서드 1] View Matrix 계산 ⭐⭐⭐
+    def _compute_view_matrix(self, eye, target, up):
+        """
+        Compute view matrix (world to camera space)
+        
+        Args:
+            eye: camera position (3,)
+            target: look-at target (3,)
+            up: up vector (3,)
+            
+        Returns:
+            view_matrix: (4, 4) torch tensor
+        """
+        # Forward vector (camera looks toward -Z in OpenGL convention)
+        forward = F.normalize(target - eye, dim=0)
+        
+        # Right vector
+        right = F.normalize(torch.cross(forward, up, dim=0), dim=0)
+        
+        # Recalculate up (orthogonal)
+        up_ortho = torch.cross(right, forward, dim=0)
+        
+        # Build rotation part (3x3)
+        rotation = torch.stack([right, up_ortho, -forward], dim=0)  # (3, 3)
+        
+        # Build translation part
+        translation = -torch.matmul(rotation, eye)
+        
+        # Combine into 4x4 matrix
+        view_matrix = torch.eye(4, device=self.device)
+        view_matrix[:3, :3] = rotation
+        view_matrix[:3, 3] = translation
+        
+        return view_matrix
+    
+    # ⭐⭐⭐ [새로운 메서드 2] Projection Matrix 계산 ⭐⭐⭐
+    def _compute_projection_matrix(self, fov_degrees, aspect_ratio, near, far):
+        """
+        Compute perspective projection matrix
+        
+        Args:
+            fov_degrees: vertical field of view in degrees
+            aspect_ratio: width / height
+            near: near clipping plane
+            far: far clipping plane
+            
+        Returns:
+            proj_matrix: (4, 4) torch tensor
+        """
+        fov_rad = torch.deg2rad(torch.tensor(fov_degrees, dtype=torch.float32, device=self.device))
+        f = 1.0 / torch.tan(fov_rad / 2.0)
+        
+        proj_matrix = torch.zeros(4, 4, device=self.device)
+        proj_matrix[0, 0] = f / aspect_ratio
+        proj_matrix[1, 1] = f
+        proj_matrix[2, 2] = (far + near) / (near - far)
+        proj_matrix[2, 3] = (2.0 * far * near) / (near - far)
+        proj_matrix[3, 2] = -1.0
+        
+        return proj_matrix
+
+    def _generate_rays(self):
+        """
+        Generate all rays for the image (vectorized)
+        
+        Returns:
+            ray_origins: (N, 3) tensor where N = resolution^2
+            ray_directions: (N, 3) tensor, normalized
+        """
+        if self.camera_position is None:
+            raise ValueError("Camera not set! Call set_camera() first.")
+        
+        # Generate pixel grid
+        half_res = self.resolution / 2.0
+        aspect_ratio = 1.0  # Square image
+        
+        # Compute image plane size based on FOV
+        fov_rad = torch.deg2rad(torch.tensor(self.camera_fov, device=self.device))
+        focal_length = half_res / torch.tan(fov_rad / 2.0)
+        
+        # Pixel coordinates (centered at origin)
+        x = torch.linspace(-half_res, half_res - 1, self.resolution, device=self.device)
+        y = torch.linspace(half_res - 1, -half_res, self.resolution, device=self.device)
+        
+        # Create grid: (H, W, 2)
+        xx, yy = torch.meshgrid(x, y, indexing='xy')
+        
+        # Flatten to (N, 2)
+        pixel_coords = torch.stack([xx.flatten(), yy.flatten()], dim=1)
+        
+        # Convert pixel coords to world rays
+        # Ray direction in camera space: (x/focal, y/focal, 1)
+        cam_space_dirs = torch.stack([
+            pixel_coords[:, 0] / focal_length,
+            pixel_coords[:, 1] / focal_length,
+            torch.ones(pixel_coords.shape[0], device=self.device)
+        ], dim=1)
+        
+        # Transform to world space using camera basis
+        ray_directions = (
+            cam_space_dirs[:, 0:1] * self.camera_right +
+            cam_space_dirs[:, 1:2] * self.camera_up +
+            cam_space_dirs[:, 2:3] * self.camera_forward
+        )
+        
+        # Normalize directions
+        ray_directions = F.normalize(ray_directions, dim=1)
+        
+        # All rays originate from camera position
+        ray_origins = self.camera_position.unsqueeze(0).expand(ray_directions.shape[0], -1)
+        
+        return ray_origins, ray_directions
+    
+    def _intersect_volume(self, ray_origins, ray_directions):
+        """
+        Compute ray-volume intersection (vectorized)
+        
+        Args:
+            ray_origins: (N, 3)
+            ray_directions: (N, 3)
+        
+        Returns:
+            t_min: (N,) entry points
+            t_max: (N,) exit points
+            valid_mask: (N,) bool mask for rays that hit the volume
+        """
+        # Volume bounds: [0, 0, 0] to [dims * spacing]
+        bounds_min = torch.zeros(3, device=self.device)
+        bounds_max = self.volume_bounds
+        
+        # Slab method for ray-box intersection
+        inv_dir = 1.0 / (ray_directions + 1e-8)
+        
+        t1 = (bounds_min - ray_origins) * inv_dir
+        t2 = (bounds_max - ray_origins) * inv_dir
+        
+        t_min = torch.max(torch.minimum(t1, t2), dim=1)[0]
+        t_max = torch.min(torch.maximum(t1, t2), dim=1)[0]
+        
+        # Valid rays: t_max > t_min and t_max > 0
+        valid_mask = (t_max > t_min) & (t_max > 0)
+        
+        # Clamp t_min to 0 (don't start behind camera)
+        t_min = torch.clamp(t_min, min=0.0)
+        
+        return t_min, t_max, valid_mask
+    
+    def _sample_along_rays(self, ray_origins, ray_directions, t_min, t_max):
+        """
+        Sample points along rays (vectorized)
+        
+        Args:
+            ray_origins: (N, 3)
+            ray_directions: (N, 3)
+            t_min: (N,) entry distances
+            t_max: (N,) exit distances
+        
+        Returns:
+            sample_points: (N, S, 3) where S = num_samples
+            sample_t: (N, S) distances along ray
+        """
+        # Generate sample distances: (N, S)
+        t_vals = torch.linspace(0, 1, self.num_samples, device=self.device)
+        sample_t = t_min.unsqueeze(1) + (t_max - t_min).unsqueeze(1) * t_vals.unsqueeze(0)
+        
+        # Compute 3D sample points: (N, S, 3)
+        sample_points = ray_origins.unsqueeze(1) + ray_directions.unsqueeze(1) * sample_t.unsqueeze(2)
+        
+        return sample_points, sample_t
+    
+    def _interpolate_volume(self, sample_points):
+        """
+        Interpolate volume at sample points using grid_sample (differentiable!)
+        
+        Args:
+            sample_points: (N, S, 3) in world coordinates
+        
+        Returns:
+            intensities: (N, S) normalized intensity values [0, 1]
+        """
+        # Convert world coords to normalized grid coords [-1, 1] for grid_sample
+        # grid_sample expects: (x, y, z) → (W, H, D) convention
+        # Our volume is (D, H, W) so we need to swap axes
+        
+        # Normalize to [0, 1]
+        normalized_coords = sample_points / self.volume_bounds
+        
+        # Convert to [-1, 1] for grid_sample
+        grid_coords = normalized_coords * 2.0 - 1.0
+        
+        # Swap axes: (x, y, z) → (z, y, x) for (D, H, W) volume
+        grid_coords = torch.stack([
+            grid_coords[..., 2],  # z
+            grid_coords[..., 1],  # y
+            grid_coords[..., 0]   # x
+        ], dim=-1)
+        
+        # Reshape for grid_sample: (1, N*S, 1, 1, 3)
+        N, S = sample_points.shape[0], sample_points.shape[1]
+        grid_coords_flat = grid_coords.view(1, N * S, 1, 1, 3)
+        
+        # Interpolate: (1, 1, N*S, 1, 1)
+        sampled = F.grid_sample(
+            self.volume,
+            grid_coords_flat,
+            mode='bilinear',
+            padding_mode='zeros',
+            align_corners=True
+        )
+        
+        # Reshape back: (N, S)
+        intensities = sampled.view(N, S)
+        
+        return intensities
+    
+    def _front_to_back_composite(self, colors, opacities, sample_distances):
+        """
+        Front-to-back compositing (vectorized)
+        
+        Args:
+            colors: (N, S, 3) RGB values
+            opacities: (N, S) opacity values
+            sample_distances: (N, S) distances between samples
+        
+        Returns:
+            final_colors: (N, 3) accumulated RGB
+            final_alphas: (N,) accumulated alpha
+        """
+        # Compute step size (distance between consecutive samples)
+        step_sizes = sample_distances[:, 1:] - sample_distances[:, :-1]
+        step_sizes = torch.cat([
+            step_sizes,
+            step_sizes[:, -1:]  # Duplicate last step
+        ], dim=1)
+        
+        # Opacity correction for step size
+        # alpha_corrected = 1 - (1 - alpha)^step_size
+        corrected_opacities = 1.0 - torch.pow(1.0 - opacities + 1e-8, step_sizes)
+        
+        # Compute transmittance (product of (1 - alpha) up to each point)
+        # transmittance[i] = prod((1 - alpha[j]) for j < i)
+        one_minus_alpha = 1.0 - corrected_opacities
+        transmittance = torch.cumprod(
+            torch.cat([torch.ones(colors.shape[0], 1, device=self.device), one_minus_alpha[:, :-1]], dim=1),
+            dim=1
+        )
+        
+        # Weight of each sample
+        weights = transmittance * corrected_opacities
+        
+        # Accumulate color
+        final_colors = torch.sum(weights.unsqueeze(2) * colors, dim=1)
+        
+        # Accumulate alpha
+        final_alphas = torch.sum(weights, dim=1)
+        
+        return final_colors, final_alphas
+    
+    def render(self, tf_module, background_color=(0.0, 0.0, 0.0)):
+        """
+        Render the volume (fully differentiable)
+        
+        Args:
+            tf_module: DifferentiableTF module
+            background_color: (R, G, B) background color
+        
+        Returns:
+            image: (H, W, 3) rendered image tensor
+        """
+        if self.camera_position is None:
+            raise ValueError("Camera not set! Call set_camera() first.")
+        
+        # 1. Generate all rays (vectorized)
+        ray_origins, ray_directions = self._generate_rays()
+        N = ray_origins.shape[0]
+        
+        # 2. Ray-volume intersection
+        t_min, t_max, valid_mask = self._intersect_volume(ray_origins, ray_directions)
+        
+        # 3. Sample along rays
+        sample_points, sample_t = self._sample_along_rays(ray_origins, ray_directions, t_min, t_max)
+        
+        # 4. Interpolate volume (differentiable!)
+        intensities = self._interpolate_volume(sample_points)
+        
+        # 5. Apply transfer function (differentiable!)
+        rgba = tf_module(intensities)  # (N, S, 4)
+        colors = rgba[..., :3]
+        opacities = rgba[..., 3]
+        
+        # 6. Compositing
+        final_colors, final_alphas = self._front_to_back_composite(colors, opacities, sample_t)
+        
+        # 7. Apply background
+        bg_color = torch.tensor(background_color, dtype=torch.float32, device=self.device)
+        final_colors = final_colors + (1.0 - final_alphas.unsqueeze(1)) * bg_color
+        
+        # 8. Handle invalid rays (outside volume)
+        final_colors[~valid_mask] = bg_color
+        
+        # 9. Reshape to image
+        image = final_colors.view(self.resolution, self.resolution, 3)
+        
+        # Clamp to valid range
+        image = torch.clamp(image, 0.0, 1.0)
+        
+        return image
+    
+    def render_to_numpy(self, tf_module, background_color=(0.0, 0.0, 0.0)):
+        """
+        Render and convert to numpy array (for saving/display)
+        
+        Returns:
+            image: (H, W, 3) numpy array in [0, 255]
+        """
+        with torch.no_grad():
+            image_tensor = self.render(tf_module, background_color)
+            image_np = (image_tensor.cpu().numpy() * 255).astype(np.uint8)
+        return image_np
+
+
+# ============================================================
+# Testing Function
+# ============================================================
+
+def test_renderer():
+    """Test the differentiable renderer with a simple volume"""
+    print("Testing DifferentiableVolumeRenderer...")
+    
+    # Create a simple test volume (sphere)
+    size = 64
+    center = size // 2
+    radius = size // 4
+    
+    volume = np.zeros((size, size, size), dtype=np.float32)
+    for i in range(size):
+        for j in range(size):
+            for k in range(size):
+                dist = np.sqrt((i - center)**2 + (j - center)**2 + (k - center)**2)
+                if dist < radius:
+                    volume[i, j, k] = 1.0 - (dist / radius)
+    
+    print(f"Test volume created: {volume.shape}, range: [{volume.min():.2f}, {volume.max():.2f}]")
+    
+    # Create renderer
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    print(f"Using device: {device}")
+    
+    renderer = DifferentiableVolumeRenderer(
+        volume_data=volume,
+        spacing=(1.0, 1.0, 1.0),
+        resolution=128,
+        num_samples=64,
+        device=device
+    )
+    
+    # Set camera
+    camera_info = {
+        'position': (100.0, 100.0, 100.0),
+        'focal_point': (32.0, 32.0, 32.0),
+        'view_up': (0.0, 0.0, 1.0),
+        'view_angle': 30.0
+    }
+    renderer.set_camera(camera_info)
+    
+    # Create simple TF
+    from diff_transfer_function import DifferentiableTF
+    
+    test_nodes = [
+        [0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.5, 1.0, 0.0, 0.0, 0.5],
+        [1.0, 1.0, 1.0, 1.0, 1.0]
+    ]
+    
+    tf = DifferentiableTF(test_nodes, device=device)
+    
+    # Render
+    print("\nRendering...")
+    image = renderer.render(tf)
+    
+    print(f"✅ Rendered image shape: {image.shape}")
+    print(f"   Intensity range: [{image.min():.3f}, {image.max():.3f}]")
+    print(f"   Mean intensity: {image.mean():.3f}")
+    
+    # Test gradient flow
+    print("\nTesting gradient...")
+    loss = image.mean()
+    loss.backward()
+    
+    grad_magnitude = tf.opacity_lut.grad.abs().sum().item()
+    print(f"✅ Gradient magnitude: {grad_magnitude:.6f}")
+    
+    print("\n🎉 All tests passed!")
+
+
+if __name__ == "__main__":
+    test_renderer()

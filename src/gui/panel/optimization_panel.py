@@ -138,6 +138,32 @@ class OptimizationPanel(BasePanel):
         
         self.content_layout.addWidget(opt_group)
         
+        # ⭐ [NEW] Optimizer Selection
+        optimizer_group, optimizer_layout = self.create_group_box("", "horizontal")
+        optimizer_layout.setContentsMargins(10, 5, 10, 5)
+        optimizer_layout.setSpacing(10)
+
+        optimizer_layout.addWidget(QLabel(" Method:"))
+
+        self.nelder_mead_radio = QPushButton("Nelder-Mead (Stable)")
+        self.nelder_mead_radio.setCheckable(True)
+        self.nelder_mead_radio.setStyleSheet(base_btn_style)
+
+        self.pytorch_radio = QPushButton("PyTorch Gradient (Fast)")
+        self.pytorch_radio.setCheckable(True)
+        self.pytorch_radio.setChecked(True)
+        self.pytorch_radio.setStyleSheet(base_btn_style)
+
+        self.optimizer_button_group = QButtonGroup(self)
+        self.optimizer_button_group.addButton(self.nelder_mead_radio)
+        self.optimizer_button_group.addButton(self.pytorch_radio)
+
+        for btn in [self.nelder_mead_radio, self.pytorch_radio]:
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            optimizer_layout.addWidget(btn)
+
+        self.content_layout.addWidget(optimizer_group)
+
         # 5. Action Buttons
         save_group, save_layout = self.create_group_box("", "horizontal")
         save_layout.setContentsMargins(10, 5, 10, 5)
@@ -209,7 +235,8 @@ class OptimizationPanel(BasePanel):
         # UI에서 설정값 가져오기
         params = {
             'maxiter': self.thresh_slider.value(),
-            'ftol': self.spin_ftol.value()
+            'ftol': self.spin_ftol.value(),
+            'use_pytorch': self.pytorch_radio.isChecked() 
         }
         
         # MainWindow로 요청
