@@ -46,6 +46,8 @@ class DifferentiableVolumeRenderer:
         # Normalize volume to [0, 1] for TF application
         self.volume_min = volume_tensor.min()
         self.volume_max = volume_tensor.max()
+        self.actual_volume_range = (self.volume_min.item(), self.volume_max.item())  # ⭐ 추가!
+
         volume_normalized = (volume_tensor - self.volume_min) / (self.volume_max - self.volume_min + 1e-8)
         
         # Reshape for grid_sample: (Batch, Channel, Depth, Height, Width)
@@ -69,6 +71,8 @@ class DifferentiableVolumeRenderer:
 
         print(f"✅ DifferentiableVolumeRenderer initialized:")
         print(f"   Volume shape: {volume_data.shape}")
+        print(f"   Actual intensity range: [{self.actual_volume_range[0]:.1f}, {self.actual_volume_range[1]:.1f}]")  # ⭐ 추가!
+
         print(f"   Resolution: {resolution}x{resolution}")
         print(f"   Samples per ray: {num_samples}")
         print(f"   Device: {device}")
@@ -371,7 +375,7 @@ class DifferentiableVolumeRenderer:
         
         return final_colors, final_alphas
     
-    def render(self, tf_module, background_color=(0.0, 0.0, 0.0)):
+    def render(self, tf_module, background_color=(1.0, 1.0, 1.0)):
         """
         Render the volume (fully differentiable)
         
@@ -433,6 +437,123 @@ class DifferentiableVolumeRenderer:
             image_np = (image_tensor.cpu().numpy() * 255).astype(np.uint8)
         return image_np
 
+    def check_visibility(self, point_3d, tf_module, opacity_threshold=0.95):
+        """
+        PyTorch 기반 differentiable visibility check
+        
+        Camera에서 point_3d까지 ray를 쏘고, 중간의 누적 opacity를 계산.
+        누적 opacity가 threshold를 넘으면 해당 point는 가려진 것.
+        
+        Args:
+            point_3d: (3,) torch.Tensor - world coordinates of target point
+            tf_module: DifferentiableTF - learnable transfer function
+            opacity_threshold: float - visibility threshold (default: 0.95)
+            
+        Returns:
+            accumulated_opacity: torch.Tensor (scalar) - differentiable!
+            is_visible: bool - True if point is visible
+        """
+        if self.camera_position is None:
+            raise ValueError("Camera not set! Call set_camera() first.")
+        
+        # 1. Ray setup
+        ray_origin = self.camera_position  # (3,)
+        ray_target = point_3d  # (3,)
+        ray_dir = ray_target - ray_origin
+        ray_length = torch.norm(ray_dir)
+        
+        if ray_length < 1e-6:
+            return torch.tensor(0.0, device=self.device, requires_grad=True), True
+        
+        ray_dir = ray_dir / ray_length
+        
+        # 2. Ray sampling (target 직전까지만 - target 자체는 제외)
+        step_size = min(self.spacing).item() * 0.5
+        # target point 바로 직전까지만 sampling
+        num_steps = max(1, int((ray_length.item() - step_size) / step_size))
+        
+        if num_steps <= 1:
+            return torch.tensor(0.0, device=self.device, requires_grad=True), True
+        
+        # t values from 0 to just before target
+        t_values = torch.linspace(0, (num_steps - 1) * step_size, num_steps, device=self.device)
+        
+        # Sample positions: (num_steps, 3)
+        sample_positions = ray_origin.unsqueeze(0) + ray_dir.unsqueeze(0) * t_values.unsqueeze(1)
+        
+        # 3. Normalize to grid_sample coordinates [-1, 1]
+        normalized_coords = sample_positions / self.volume_bounds
+        grid_coords = normalized_coords * 2.0 - 1.0
+        
+        # grid_sample expects (B, N, 1, 1, 3) for 3D volume
+        grid_coords = grid_coords.view(1, num_steps, 1, 1, 3)
+        
+        # Swap axes: (x, y, z) → (z, y, x) for (D, H, W) volume convention
+        grid_coords = torch.stack([
+            grid_coords[..., 2],
+            grid_coords[..., 1],
+            grid_coords[..., 0]
+        ], dim=-1)
+        
+        # 4. Volume interpolation (differentiable!)
+        sampled = F.grid_sample(
+            self.volume,  # (1, 1, D, H, W)
+            grid_coords,
+            mode='bilinear',
+            padding_mode='zeros',
+            align_corners=True
+        )
+        
+        intensities = sampled.view(num_steps)  # (num_steps,)
+        
+        # 5. Apply transfer function (differentiable!)
+        opacities = tf_module.get_opacity_only(intensities)  # (num_steps,)
+        
+        # 6. Front-to-back compositing (differentiable)
+        # Clamp to avoid numerical issues with cumprod
+        one_minus_alpha = torch.clamp(1.0 - opacities, min=1e-6, max=1.0)
+        
+        # Transmittance: cumulative product of (1 - alpha)
+        transmittance = torch.cumprod(one_minus_alpha, dim=0)
+        
+        # Final accumulated opacity
+        accumulated_opacity = 1.0 - transmittance[-1]
+        
+        # Visibility decision (not differentiable, just for logic)
+        is_visible = accumulated_opacity.item() < opacity_threshold
+        
+        return accumulated_opacity, is_visible
+
+    def check_visibility_batch(self, points_3d, tf_module, opacity_threshold=0.95):
+        """
+        Batch version of visibility check (for multiple points)
+        
+        Args:
+            points_3d: (N, 3) torch.Tensor - world coordinates
+            tf_module: DifferentiableTF
+            opacity_threshold: float
+            
+        Returns:
+            accumulated_opacities: (N,) torch.Tensor - differentiable
+            visibility_mask: (N,) bool tensor
+        """
+        N = points_3d.shape[0]
+        
+        accumulated_opacities = []
+        visibility_mask = []
+        
+        for i in range(N):
+            acc_opacity, is_visible = self.check_visibility(
+                points_3d[i], tf_module, opacity_threshold
+            )
+            accumulated_opacities.append(acc_opacity)
+            visibility_mask.append(is_visible)
+        
+        # Stack into tensors
+        accumulated_opacities = torch.stack(accumulated_opacities)  # (N,)
+        visibility_mask = torch.tensor(visibility_mask, device=self.device)  # (N,)
+        
+        return accumulated_opacities, visibility_mask
 
 # ============================================================
 # Testing Function

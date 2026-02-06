@@ -20,7 +20,9 @@ import numpy as np
 import torch
 from PIL import Image
 from datetime import datetime
-
+import matplotlib
+matplotlib.use('Agg')  # ⭐ GUI 없이 파일만 저장
+import matplotlib.pyplot as plt
 try:
     # Relative import (when used as module)
     from .diff_renderer import DifferentiableVolumeRenderer
@@ -78,8 +80,14 @@ class DiffOptimizer:
         self.points_3d = torch.tensor(projection_points_3d, dtype=torch.float32, device=device)
         
         # Create differentiable components
-        self.tf = DifferentiableTF(initial_nodes, device=device)
-        
+        volume_range = (volume_data.min(), volume_data.max())
+        self.tf = DifferentiableTF(
+            initial_nodes, 
+            volume_range=volume_range,
+            num_bins=128,  # 고정값 (나중에 파라미터로 받을 수 있음) bin 값
+            device=device
+        )
+
         self.renderer = DifferentiableVolumeRenderer(
             volume_data=volume_data,
             spacing=spacing,
@@ -87,7 +95,7 @@ class DiffOptimizer:
             num_samples=128,
             device=device
         )
-        
+
         self.renderer.set_camera(camera_info)
         
         # ⭐ VTK 렌더링 이미지 저장용
@@ -97,7 +105,7 @@ class DiffOptimizer:
         # PyTorch optimizer (Adam is stable and fast)
         self.optimizer = torch.optim.Adam(
             self.tf.parameters(),
-            lr=0.001,
+            lr=0.05,
             betas=(0.9, 0.999)
         )
         
@@ -110,7 +118,14 @@ class DiffOptimizer:
         self.best_nodes = initial_nodes
         self.converged = False
         self.consecutive_converged = 0
+        self.initial_opacity_lut = self.tf.opacity_lut.detach().clone()
         
+        # ⭐ Mask storage for result saving
+        self.last_full_mask = None
+        self.last_visible_mask = None
+        self.last_visible_samples = []
+        self.last_grid_samples = []
+
         print(f"✅ DiffOptimizer initialized:")
         print(f"   Device: {device}")
         print(f"   3D Points: {len(projection_points_3d)}")
@@ -259,7 +274,7 @@ class DiffOptimizer:
                 print("⚠️ Waiting for external VTK rendering...")
                 return {
                     'loss': 0.0,
-                    'nodes': self.tf.to_nodes(),
+                    'nodes': self.tf.to_nodes_direct(),
                     'image_path': None,
                     'iteration': self.iteration,
                     'converged': False,
@@ -273,6 +288,52 @@ class DiffOptimizer:
             # ⭐ Gradient 계산을 위한 proxy tensor (PyTorch 저해상도 렌더링)
             # SAM은 VTK 이미지 사용, Backprop은 PyTorch 렌더링 사용
             image_tensor = self.renderer.render(self.tf)  # (256, 256, 3)
+
+            # ⭐ DEBUG: PyTorch 렌더링 이미지도 저장해서 비교
+            pytorch_save_dir = "./resources/Rendered_Image_pytorch"
+            os.makedirs(pytorch_save_dir, exist_ok=True)
+            pytorch_image_np = (image_tensor.detach().cpu().numpy() * 255).astype(np.uint8)
+            pytorch_image_path = os.path.join(pytorch_save_dir, f"pytorch_render_{self.iteration:03d}.png")
+            Image.fromarray(pytorch_image_np).save(pytorch_image_path)
+            print(f"   🔷 PyTorch render saved: {pytorch_image_path}")
+
+            # ⭐ TF 변화 시각화 저장
+            tf_save_dir = "./resources/TF_graphs"
+            os.makedirs(tf_save_dir, exist_ok=True)
+            
+            opacity_np = self.tf.opacity_lut.detach().cpu().numpy()
+            color_np = self.tf.color_lut.detach().cpu().numpy()  # (256, 3)
+            initial_opacity_np = self.initial_opacity_lut.cpu().numpy()
+
+            # ⭐ Dynamic bin size
+            num_bins = self.tf.num_bins
+            
+            fig, ax = plt.subplots(figsize=(10, 4))
+            
+            # 초기 TF (회색 점선)
+            ax.plot(range(num_bins), initial_opacity_np, 'k--', linewidth=1, label='Initial', alpha=0.3)
+            
+            # 현재 TF (색상 막대로 표시)
+            for i in range(num_bins):
+                color = color_np[i]  # RGB (0~1)
+                ax.bar(i, opacity_np[i], width=1, color=color, alpha=0.8)
+            
+            # ⭐ Dynamic labels based on actual volume range
+            ax.set_xlabel(f'Bin Index (Volume range: [{self.tf.volume_min:.0f}, {self.tf.volume_max:.0f}])')
+            ax.set_ylabel('Opacity (0-1)')
+            ax.set_title(f'Transfer Function - Iteration {self.iteration}')
+            ax.set_ylim(0, 1)
+            ax.set_xlim(0, num_bins - 1)
+            ax.legend()
+            ax.grid(True, alpha=0.3)
+            plt.tight_layout()
+            
+            tf_graph_path = os.path.join(tf_save_dir, f"tf_iter_{self.iteration:03d}.png")
+            plt.savefig(tf_graph_path, dpi=100)
+            plt.close()
+            
+            print(f"   📊 TF graph saved: {tf_graph_path}")
+            
             
         else:
             # PyTorch 렌더링만 사용 (기존 방식)
@@ -299,10 +360,10 @@ class DiffOptimizer:
         self.iteration += 1
         if loss_value < self.best_loss:
             self.best_loss = loss_value
-            self.best_nodes = self.tf.to_nodes()
+            self.best_nodes = self.tf.to_nodes_direct()
         
         # 6. Return current state
-        current_nodes = self.tf.to_nodes()
+        current_nodes = self.tf.to_nodes_direct()
         
         return {
             'loss': loss_value,
@@ -335,196 +396,200 @@ class DiffOptimizer:
     
     def _calculate_loss(self, image_tensor, image_path):
         """
-        Calculate loss using SAM mask difference (full vs visible)
-        Based on support_optimization.py logic
+        Differentiable loss calculation
+        
+        전략:
+        1. 3D points를 2D로 projection
+        2. Grid sampling으로 대표점 선택
+        3. 각 점에 대해 differentiable visibility check
+        4. 가려진 점들(occluded)의 visibility opacity를 loss로 사용
+        
+        핵심: 
+        - visible points로 만든 SAM mask와 full points로 만든 SAM mask가 같아지는 것이 목표
+        - 가려진 점들의 accumulated_opacity를 낮추면 → 그 점들이 보이게 됨 → mask 일치
         
         Args:
-            image_tensor: (H, W, 3) torch tensor
+            image_tensor: (H, W, 3) torch tensor (for gradient flow)
             image_path: path to saved image (for SAM)
         
         Returns:
             loss_value: float (for logging)
             loss_tensor: torch.Tensor (for backprop)
         """
-        # ⭐⭐⭐ Load image and check actual resolution ⭐⭐⭐
-        image_pil = Image.open(image_path).convert('L')
-        actual_w, actual_h = image_pil.size
-        
-        # VTK 렌더링 사용 시 해상도 검증
-        if self.use_vtk_rendering:
-            if self.vtk_resolution != (actual_w, actual_h):
-                print(f"⚠️ Resolution mismatch! Expected {self.vtk_resolution}, got ({actual_w}, {actual_h})")
-                # 해상도 업데이트
-                self.vtk_resolution = (actual_w, actual_h)
-        
-        img_arr = np.array(image_pil) / 255.0
-        h, w = img_arr.shape
-        print(f"[DEBUG] Image resolution: {w}x{h}")
-
-        
-        # ⭐ Project 3D points to 2D using PyTorch camera
+        # ─────────────────────────────────────────────────────────────
+        # 1. Project 3D points to 2D
+        # ─────────────────────────────────────────────────────────────
         projection_results = self._project_points_to_2d(self.points_3d)
         
         if not projection_results:
             print("   ⚠️ No points projected to screen!")
-            loss_val = 10.0
-            loss_tensor = torch.tensor(loss_val, device=self.device)
-            return loss_val, loss_tensor
+            loss_tensor = torch.tensor(10.0, device=self.device, requires_grad=True)
+            return 10.0, loss_tensor
         
-        print(f"[DEBUG] Projected {len(projection_results)}/{len(self.points_3d)} points")
-        
-        # ⭐ Grid Sampling (16개 내외 대표점 추출)
+        # ─────────────────────────────────────────────────────────────
+        # 2. Grid Sampling (대표점 선택)
+        # ─────────────────────────────────────────────────────────────
         grid_samples = self.sample_grid_representative_points(
             projection_results, grid_size=4
         )
         
-        print(f"[DEBUG] Grid sampled {len(grid_samples)} representative points")
+        if not grid_samples:
+            print("   ⚠️ No grid samples!")
+            loss_tensor = torch.tensor(10.0, device=self.device, requires_grad=True)
+            return 10.0, loss_tensor
         
-        # ⭐ Visibility Check & Classification
-        visible_samples = []
-        occluded_count = 0
-        visibility_results = {}
-        
-        if self.feature_analyzer:
-            # Ray-casting으로 진짜 보이는지 확인
-            tf_lut = self._get_current_tf_lut(self.tf.to_nodes())
-            camera_pos = self._get_camera_position()
-            
-            for sample in grid_samples:
-                idx = sample['idx']
-                point_3d = self.points_3d[idx].cpu().numpy()
-                
-                is_visible, acc_opacity = self.feature_analyzer.check_point_visibility(
-                    point_3d,
-                    camera_pos,
-                    tf_lut,
-                    opacity_threshold=0.95
-                )
-                
-                visibility_results[idx] = (is_visible, acc_opacity)
-                
-                if is_visible:
-                    visible_samples.append(sample)
-                else:
-                    occluded_count += 1
-        else:
-            # Analyzer 없으면 픽셀 밝기로 판단
-            for sample in grid_samples:
-                px, py = sample['pt']
-                
-                # ⭐ Bounds check (VTK 이미지 크기 기준)
-                if 0 <= px < w and 0 <= py < h:
-                    intensity = img_arr[py, px]
-                    
-                    if intensity > 0.1:  # Visibility threshold
-                        visible_samples.append(sample)
-                    else:
-                        occluded_count += 1
-                else:
-                    print(f"⚠️ Point ({px}, {py}) out of bounds ({w}x{h})")
-                    occluded_count += 1
-        
-        total_samples = len(grid_samples)
-        vis_ratio = len(visible_samples) / total_samples if total_samples > 0 else 0
-        
-        # Get current average opacity
-        avg_opacity = self.tf.opacity_lut.mean()
+        print(f"   📍 Grid sampled {len(grid_samples)} representative points")
         
         # ─────────────────────────────────────────────────────────────
-        # [Case A] Mostly Occluded (< 30% visible)
+        # 3. Differentiable Visibility Check (PyTorch!)
         # ─────────────────────────────────────────────────────────────
-        if vis_ratio < 0.3:
-            penalty = 5.0 + (1.0 - vis_ratio) * 5.0
+        visibility_opacities = []  # differentiable tensors
+        visibility_flags = []      # bool flags
+        
+        for sample in grid_samples:
+            idx = sample['idx']
+            point_3d = self.points_3d[idx]  # torch.Tensor
             
-            # Extra penalty if too transparent
-            if avg_opacity < 0.1:
-                penalty += (0.1 - avg_opacity.item()) * 10.0
+            # ⭐ PyTorch 기반 visibility check
+            acc_opacity, is_visible = self.renderer.check_visibility(
+                point_3d, self.tf, opacity_threshold=0.99
+            )
             
-            # Differentiable loss: penalize low opacity
-            opacity_penalty = (1.0 - avg_opacity) * 5.0
-            loss_tensor = opacity_penalty + torch.tensor(penalty - 5.0, device=self.device)
-            
-            print(f"   👻 Mostly Occluded ({len(visible_samples)}/{total_samples}). Penalty: {penalty:.4f}")
-            
-            return penalty, loss_tensor
+            visibility_opacities.append(acc_opacity)
+            visibility_flags.append(is_visible)
+        
+        visible_count = sum(visibility_flags)
+        total_count = len(visibility_flags)
+        vis_ratio = visible_count / total_count if total_count > 0 else 0
+        
+        print(f"   👁️ Visibility: {visible_count}/{total_count} ({vis_ratio:.1%})")
         
         # ─────────────────────────────────────────────────────────────
-        # [Case B] Visible (>= 30% visible) - optimize with mask difference
+        # 4. 가려진 점들(occluded)의 opacity 수집
         # ─────────────────────────────────────────────────────────────
-        else:
-            try:
-                # 1) Full Mask (all grid sampled points)
-                full_pts_2d = [s['pt'] for s in grid_samples]
-                full_input_points = [list(pt) for pt in full_pts_2d]
-                full_input_labels = [1] * len(full_input_points)
-                full_mask = self.sam_wrapper.predict(image_path, full_input_points, full_input_labels)
-                
-                # 2) Visible Mask (only visible points)
-                visible_pts_2d = [s['pt'] for s in visible_samples]
+        occluded_opacities = []
+        for opacity, is_vis in zip(visibility_opacities, visibility_flags):
+            if not is_vis:
+                occluded_opacities.append(opacity)
+        
+        # ─────────────────────────────────────────────────────────────
+        # 5. Loss 계산
+        # ─────────────────────────────────────────────────────────────
+        
+        # Case A: 모든 점이 보임 → 수렴!
+        if len(occluded_opacities) == 0:
+            self.converged = True
+            print(f"   ✅ Converged! All points visible.")
+            loss_tensor = torch.tensor(0.001, device=self.device, requires_grad=True)
+            return 0.001, loss_tensor
+        
+        # Case B: 가려진 점들이 있음 → 그 점들의 opacity를 줄여야 함
+        # ⭐ 핵심 Loss: 가려진 점들의 accumulated opacity
+        occluded_opacities_tensor = torch.stack(occluded_opacities)
+        
+        # Mean으로 하면 가려진 점 개수에 무관하게 일정한 scale
+        occlusion_loss = occluded_opacities_tensor.mean()
+        
+        # ─────────────────────────────────────────────────────────────
+        # 6. (Optional) SAM mask로 검증 및 디버깅
+        # ─────────────────────────────────────────────────────────────
+        mask_diff_ratio = 0.0
+        try:
+            # Full mask (모든 점)
+            full_pts_2d = [s['pt'] for s in grid_samples]
+            full_input_points = [list(pt) for pt in full_pts_2d]
+            full_input_labels = [1] * len(full_input_points)
+            full_mask = self.sam_wrapper.predict(image_path, full_input_points, full_input_labels)
+            
+            # Visible mask (보이는 점들만)
+            visible_pts_2d = [s['pt'] for s, flag in zip(grid_samples, visibility_flags) if flag]
+            
+            if len(visible_pts_2d) > 0 and full_mask is not None:
                 visible_input_points = [list(pt) for pt in visible_pts_2d]
                 visible_input_labels = [1] * len(visible_input_points)
                 visible_mask = self.sam_wrapper.predict(image_path, visible_input_points, visible_input_labels)
                 
-                if full_mask is None or visible_mask is None:
-                    loss_val = 5.0
-                    loss_tensor = torch.tensor(loss_val, device=self.device)
-                    return loss_val, loss_tensor
-                
-                # 3) Mask Difference Loss (XOR)
-                mask_diff = np.logical_xor(full_mask, visible_mask).astype(float)
-                mask_diff_loss = np.mean(mask_diff)
-                
-                # ⭐ DEBUG: Save masks for inspection
-                if self.iteration % 5 == 0:
-                    debug_dir = os.path.join(self.temp_dir, "masks")
-                    os.makedirs(debug_dir, exist_ok=True)
+                # ⭐ Store masks and samples for result saving
+                self.last_full_mask = full_mask
+                self.last_visible_mask = visible_mask
+                self.last_visible_samples = [s for s, flag in zip(grid_samples, visibility_flags) if flag]
+                self.last_grid_samples = grid_samples
+
+                if visible_mask is not None:
+                    # Mask diff 계산 (디버깅/로깅용)
+                    mask_diff = np.logical_xor(full_mask, visible_mask).astype(float)
+                    mask_diff_ratio = np.mean(mask_diff)
                     
-                    Image.fromarray((full_mask * 255).astype(np.uint8)).save(
-                        os.path.join(debug_dir, f"full_mask_{self.iteration}.png")
-                    )
-                    Image.fromarray((visible_mask * 255).astype(np.uint8)).save(
-                        os.path.join(debug_dir, f"visible_mask_{self.iteration}.png")
-                    )
-                
-                # ⭐ Early stopping if converged
-                if mask_diff_loss < 0.001:
-                    self.converged = True
-                    print(f"✅ Converged! MaskDiff={mask_diff_loss:.4f} < 0.001")
-                    loss_tensor = torch.tensor(mask_diff_loss * 10.0, device=self.device)
-                    return mask_diff_loss * 10.0, loss_tensor
-                
-                # 4) Calculate opacity penalty for occluded points
-                opacity_penalty = 0.0
-                
-                if self.feature_analyzer and visibility_results:
-                    for sample in grid_samples:
-                        is_visible, acc_opacity = visibility_results[sample['idx']]
-                        if not is_visible:
-                            opacity_penalty += acc_opacity * 0.5
-                    opacity_penalty /= len(grid_samples)
-                else:
-                    # Simplified: use average opacity as proxy
-                    opacity_penalty = avg_opacity.item() * 0.5 * occluded_count / total_samples
-                
-                total_loss = mask_diff_loss * 10.0 + opacity_penalty
-                
-                # Differentiable loss tensor
-                # Use image brightness as differentiable proxy
-                image_brightness = image_tensor.mean()
-                brightness_term = (1.0 - image_brightness) * 0.5
-                loss_tensor = brightness_term + torch.tensor(mask_diff_loss * 10.0, device=self.device)
-                
-                print(f"   📉 Loss: {total_loss:.4f} (MaskDiff={mask_diff_loss:.4f}, OpacityPenalty={opacity_penalty:.4f})")
-                
-                return total_loss, loss_tensor
-                
-            except Exception as e:
-                print(f"   ❌ SAM error: {e}")
-                traceback.print_exc()
-                loss_val = 10.0
-                loss_tensor = torch.tensor(loss_val, device=self.device)
-                return loss_val, loss_tensor
-    
+                    # Convergence check (mask 기준)
+                    if mask_diff_ratio < 0.01 and vis_ratio > 0.9:
+                        self.converged = True
+                        print(f"   ✅ Converged! MaskDiff={mask_diff_ratio:.4f}")
+                    
+                    # Debug: Save masks
+                    if self.iteration % 5 == 0:
+                        debug_dir = os.path.join(self.temp_dir, "masks")
+                        os.makedirs(debug_dir, exist_ok=True)
+                        Image.fromarray((full_mask * 255).astype(np.uint8)).save(
+                            os.path.join(debug_dir, f"full_mask_{self.iteration}.png")
+                        )
+                        Image.fromarray((visible_mask * 255).astype(np.uint8)).save(
+                            os.path.join(debug_dir, f"visible_mask_{self.iteration}.png")
+                        )
+                        
+        except Exception as e:
+            print(f"   ⚠️ SAM prediction failed (non-critical): {e}")
+        
+        # ─────────────────────────────────────────────────────────────
+        # 7. Final Loss
+        # ─────────────────────────────────────────────────────────────
+        initial_opacity = self.initial_opacity_lut
+        current_opacity = self.tf.opacity_lut
+
+        # ⭐ 1. Initial opacity 기반 weight (원본 보호)
+        initial_weights = torch.ones_like(initial_opacity)
+        initial_weights[initial_opacity > 0.7] = 0.2   # 높았던 것 → 자유롭게 감소
+        initial_weights[(initial_opacity >= 0.3) & (initial_opacity <= 0.7)] = 1.0  # 중간 → 보통 보호
+        initial_weights[initial_opacity < 0.3] = 5.0   # 낮았던 것 → 강력 보호
+
+        # ⭐ 2. Current opacity 기반 weight (하한선 보호)
+        current_weights = torch.ones_like(current_opacity)
+        current_weights[current_opacity > 0.7] = 0.2   # 여전히 높으면 → 더 줄여도 OK
+        current_weights[(current_opacity >= 0.3) & (current_opacity <= 0.7)] = 1.0  # 중간 → 보호
+        current_weights[current_opacity < 0.3] = 5.0   # 낮아졌으면 → 더 이상 NO!
+
+        # ⭐ 3. 두 weight의 maximum (더 보호적인 쪽 선택)
+        opacity_weights = torch.maximum(initial_weights, current_weights)
+
+
+        # Weighted regularization
+        regularization_loss = (
+            ((current_opacity - initial_opacity).pow(2) * opacity_weights).mean()
+        )        
+        opacity_diff = self.tf.opacity_lut[1:] - self.tf.opacity_lut[:-1]
+        smoothness_loss = (opacity_diff ** 2).mean()
+
+        sam_feedback_weight = 1.0 + mask_diff_ratio * 50.0
+
+
+        base_occlusion_weight = 50.0
+        regularization_weight = 30.0
+        smoothness_weight = 50.0
+
+        adaptive_occlusion_weight = base_occlusion_weight * sam_feedback_weight
+
+
+        loss_tensor = occlusion_loss * adaptive_occlusion_weight + regularization_loss * regularization_weight + smoothness_loss * smoothness_weight
+        loss_value = loss_tensor.item()
+        
+        print(f"   Loss: {loss_value:.4f}")
+        print(f"      - Occlusion: {occlusion_loss.item():.4f} (weight: {adaptive_occlusion_weight:.2f})")
+        print(f"      - Regularization: {regularization_loss.item():.4f}")
+        print(f"      - Smoothness: {smoothness_loss.item():.4f}")
+        print(f"      - SAM feedback: mask_diff={mask_diff_ratio:.3f} → weight_multiplier={sam_feedback_weight:.2f}")
+
+        return loss_value, loss_tensor
+
+
     def _get_current_tf_lut(self, tf_nodes):
         """TF 노드로부터 Opacity LUT (256) 생성 (support_optimization.py와 동일)"""
         lut = np.zeros(256, dtype=np.float32)
@@ -601,7 +666,7 @@ class DiffOptimizer:
     
     def get_current_nodes(self):
         """Get current TF nodes"""
-        return self.tf.to_nodes()
+        return self.tf.to_nodes_direct()
     
     def get_best_nodes(self):
         """Get best TF nodes seen so far"""

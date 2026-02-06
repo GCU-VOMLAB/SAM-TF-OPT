@@ -35,6 +35,14 @@ class OptimizationWorker(QObject):
         if not os.path.exists(self.save_dir):
             os.makedirs(self.save_dir)
         
+        # ⭐ 새로운 결과 폴더 변수들
+        self.result_base_dir = None
+        self.rendering_dir = None
+        self.sam_masks_dir = None
+        self.tf_graphs_dir = None
+        self.points_overlay_dir = None
+        self.iteration_counter = 0
+
         # 동기화 도구
         self.sync_mutex = QMutex()
         self.sync_condition = QWaitCondition()
@@ -48,7 +56,7 @@ class OptimizationWorker(QObject):
 
 
     def set_pytorch_optimizer(self, volume_data, spacing, initial_nodes, camera_info, 
-                              feature_analyzer=None, use_vtk_rendering=True, vtk_resolution=None):
+                                feature_analyzer=None, use_vtk_rendering=True, vtk_resolution=None):
         """
         ⭐ PyTorch Optimizer 설정 (3D points 직접 전달)
         
@@ -77,6 +85,173 @@ class OptimizationWorker(QObject):
             use_vtk_rendering=use_vtk_rendering,
             vtk_resolution=vtk_resolution
         )
+
+    def setup_result_folders(self):
+        """Optimization 시작 시 결과 저장 폴더 구조 생성"""
+        from datetime import datetime
+        
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.result_base_dir = f"./resources/results/{timestamp}"
+        
+        self.rendering_dir = os.path.join(self.result_base_dir, "rendering")
+        self.sam_masks_dir = os.path.join(self.result_base_dir, "sam_masks")
+        self.tf_graphs_dir = os.path.join(self.result_base_dir, "tf_graphs")
+        self.points_overlay_dir = os.path.join(self.result_base_dir, "points_overlay")
+        
+        for folder in [self.rendering_dir, self.sam_masks_dir, 
+                        self.tf_graphs_dir, self.points_overlay_dir]:
+            os.makedirs(folder, exist_ok=True)
+        
+        print(f"📁 Result folders created: {self.result_base_dir}")
+        self.iteration_counter = 0
+        return self.result_base_dir
+
+    def save_reprojected_gt_mask(self, renderer):
+        """GT Mask를 현재 view에 reprojection하여 저장 (optimization 시작 시 1회)"""
+        if self.result_base_dir is None:
+            return
+        
+        try:
+            projection_results = self.project_3d_to_current_view_with_indices(
+                self.initial_3d_points, renderer
+            )
+            
+            if not projection_results:
+                print("⚠️ No points to reproject for GT mask")
+                return
+            
+            pts_2d = [p[1] for p in projection_results]
+            render_window = renderer.vtk_widget.GetRenderWindow()
+            width, height = render_window.GetSize()
+            
+            reprojected_mask = np.zeros((height, width), dtype=np.uint8)
+            
+            for x, y in pts_2d:
+                if 0 <= x < width and 0 <= y < height:
+                    for dy in range(-3, 4):
+                        for dx in range(-3, 4):
+                            if dx*dx + dy*dy <= 9:
+                                nx, ny = x + dx, y + dy
+                                if 0 <= nx < width and 0 <= ny < height:
+                                    reprojected_mask[ny, nx] = 255
+            
+            save_path = os.path.join(self.result_base_dir, "reprojected_gt_mask.png")
+            PIL.Image.fromarray(reprojected_mask).save(save_path)
+            print(f"💾 Reprojected GT mask saved: {save_path}")
+            
+        except Exception as e:
+            print(f"❌ Failed to save reprojected GT mask: {e}")
+            import traceback
+            traceback.print_exc()
+
+    def save_iteration_results(self, image_path, full_mask, visible_mask, 
+                                new_nodes, visible_samples, all_samples):
+        """각 iteration 결과 저장"""
+        if self.result_base_dir is None:
+            return
+        
+        self.iteration_counter += 1
+        iter_num = self.iteration_counter
+        
+        try:
+            # 1. Rendering 이미지 복사
+            if image_path and os.path.exists(image_path):
+                import shutil
+                rendering_dest = os.path.join(self.rendering_dir, f"iter_{iter_num:03d}.png")
+                shutil.copy(image_path, rendering_dest)
+            
+            # 2. SAM masks 저장
+            if full_mask is not None:
+                full_mask_img = PIL.Image.fromarray((full_mask * 255).astype(np.uint8))
+                full_mask_img.save(os.path.join(self.sam_masks_dir, f"full_mask_iter_{iter_num:03d}.png"))
+            
+            if visible_mask is not None:
+                visible_mask_img = PIL.Image.fromarray((visible_mask * 255).astype(np.uint8))
+                visible_mask_img.save(os.path.join(self.sam_masks_dir, f"visible_mask_iter_{iter_num:03d}.png"))
+            
+            # 3. TF Graph 저장
+            self._save_tf_graph(new_nodes, iter_num)
+            
+            # 4. Points Overlay 저장
+            self._save_points_overlay(image_path, visible_samples, all_samples, iter_num)
+            
+        except Exception as e:
+            print(f"⚠️ Failed to save iteration {iter_num} results: {e}")
+
+    def _save_tf_graph(self, nodes, iter_num):
+        """TF Graph 시각화 저장"""
+        import matplotlib.pyplot as plt
+        
+        try:
+            opacity_lut = np.zeros(256)
+            sorted_nodes = sorted(nodes, key=lambda x: x[0])
+            
+            for i in range(256):
+                intensity = i / 255.0
+                if intensity <= sorted_nodes[0][0]:
+                    opacity_lut[i] = sorted_nodes[0][4]
+                elif intensity >= sorted_nodes[-1][0]:
+                    opacity_lut[i] = sorted_nodes[-1][4]
+                else:
+                    for j in range(len(sorted_nodes) - 1):
+                        if sorted_nodes[j][0] <= intensity <= sorted_nodes[j+1][0]:
+                            t = (intensity - sorted_nodes[j][0]) / (sorted_nodes[j+1][0] - sorted_nodes[j][0])
+                            opacity_lut[i] = sorted_nodes[j][4] * (1-t) + sorted_nodes[j+1][4] * t
+                            break
+            
+            fig, ax = plt.subplots(figsize=(10, 4))
+            ax.bar(range(256), opacity_lut, width=1, color='gray', alpha=0.8)
+            
+            for node in sorted_nodes:
+                if node[4] > 0:
+                    x = int(node[0] * 255)
+                    y = node[4]
+                    ax.plot(x, y, 'ro', markersize=8)
+            
+            ax.set_xlabel('Intensity (0-255)')
+            ax.set_ylabel('Opacity (0-1)')
+            ax.set_title(f'Transfer Function - Iteration {iter_num}')
+            ax.set_ylim(0, 1)
+            ax.set_xlim(0, 255)
+            ax.grid(True, alpha=0.3)
+            plt.tight_layout()
+            
+            save_path = os.path.join(self.tf_graphs_dir, f"iter_{iter_num:03d}.png")
+            plt.savefig(save_path, dpi=100)
+            plt.close()
+            
+        except Exception as e:
+            print(f"⚠️ TF graph save failed: {e}")
+
+    def _save_points_overlay(self, image_path, visible_samples, all_samples, iter_num):
+        """렌더링 이미지 위에 visible(초록)/invisible(빨강) 포인트 표시"""
+        from PIL import ImageDraw
+        
+        try:
+            if not image_path or not os.path.exists(image_path):
+                return
+            
+            img = PIL.Image.open(image_path).convert('RGB')
+            draw = ImageDraw.Draw(img)
+            
+            visible_indices = set([s['idx'] for s in visible_samples]) if visible_samples else set()
+            
+            for sample in all_samples:
+                pt = sample['pt']
+                idx = sample['idx']
+                x, y = int(pt[0]), int(pt[1])
+                
+                color = (0, 255, 0) if idx in visible_indices else (255, 0, 0)
+                radius = 5
+                
+                draw.ellipse([x-radius, y-radius, x+radius, y+radius], 
+                            fill=color, outline=(255, 255, 255), width=2)
+            
+            save_path = os.path.join(self.points_overlay_dir, f"iter_{iter_num:03d}.png")
+            img.save(save_path)
+            
+        except Exception as e:
+            print(f"⚠️ Points overlay save failed: {e}")
 
     def sample_representative_points(self, points_2d, k=5):
         """
@@ -195,19 +370,26 @@ class OptimizationWorker(QObject):
 
 
     def run(self):
-        try:
-            if self.use_pytorch and self.pytorch_optimizer:
-                final_nodes = self._run_pytorch_optimization()
-            else:
-                final_nodes = self._run_nelder_mead_optimization()
-            
-            self.result_ready.emit(final_nodes)
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            self.error_occurred.emit(str(e))
-        finally:
-            self.finished.emit()
+            try:
+                # ⭐ Setup result folders at start
+                self.setup_result_folders()
+                
+                # ⭐ Save reprojected GT mask (once)
+                if hasattr(self, 'renderer_ref') and self.renderer_ref:
+                    self.save_reprojected_gt_mask(self.renderer_ref)
+                
+                if self.use_pytorch and self.pytorch_optimizer:
+                    final_nodes = self._run_pytorch_optimization()
+                else:
+                    final_nodes = self._run_nelder_mead_optimization()
+                
+                self.result_ready.emit(final_nodes)
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                self.error_occurred.emit(str(e))
+            finally:
+                self.finished.emit()
 
     def _run_nelder_mead_optimization(self):
         """기존 Nelder-Mead 최적화 (시그널은 run()에서 처리)"""
@@ -218,7 +400,7 @@ class OptimizationWorker(QObject):
         """
         PyTorch 최적화 실행 (VTK 렌더링 동기화 지원)
         """
-        num_iterations = 50
+        num_iterations = 100
         
         for i in range(num_iterations):
             # ⭐⭐⭐ [핵심] VTK 렌더링 사용 시 이미지 먼저 요청 ⭐⭐⭐
@@ -250,6 +432,17 @@ class OptimizationWorker(QObject):
             
             print(f"[PyTorch] Iteration {i+1}/{num_iterations}: Loss={result['loss']:.4f}")
             
+            # ⭐ Save iteration results (if optimizer has mask data)
+            if hasattr(self.pytorch_optimizer, 'last_full_mask'):
+                self.save_iteration_results(
+                    image_path=image_path if not self.pytorch_optimizer.use_vtk_rendering else self.latest_image_path,
+                    full_mask=self.pytorch_optimizer.last_full_mask,
+                    visible_mask=self.pytorch_optimizer.last_visible_mask,
+                    new_nodes=result['nodes'],
+                    visible_samples=self.pytorch_optimizer.last_visible_samples,
+                    all_samples=self.pytorch_optimizer.last_grid_samples
+                )
+
             # ⭐ Converged 체크
             if result.get('converged', False):
                 print(f"✅ Early stopping at iteration {i+1}")
@@ -366,7 +559,29 @@ class OptimizationWorker(QObject):
                 
                 if full_mask is None or visible_mask is None:
                     return 5.0
+
+                # ⭐ Save iteration results
+                self.save_iteration_results(
+                    image_path=image_path,
+                    full_mask=full_mask,
+                    visible_mask=visible_mask,
+                    new_nodes=new_nodes,
+                    visible_samples=visible_samples,
+                    all_samples=grid_samples
+                )
+
+                # ⭐ Save masks to resources/optimization_images
+                if not hasattr(self, 'nelder_mead_iteration'):
+                    self.nelder_mead_iteration = 0
+                self.nelder_mead_iteration += 1
                 
+                full_mask_img = PIL.Image.fromarray((full_mask * 255).astype(np.uint8))
+                visible_mask_img = PIL.Image.fromarray((visible_mask * 255).astype(np.uint8))
+                
+                full_mask_img.save(os.path.join(self.save_dir, f"full_mask_iter_{self.nelder_mead_iteration:03d}.png"))
+                visible_mask_img.save(os.path.join(self.save_dir, f"visible_mask_iter_{self.nelder_mead_iteration:03d}.png"))
+
+
                 # 3) Mask Difference Loss
                 mask_diff = np.logical_xor(full_mask, visible_mask).astype(float)
                 mask_diff_loss = np.mean(mask_diff)

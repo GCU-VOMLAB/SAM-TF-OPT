@@ -279,8 +279,7 @@ class FeatureAnalyzer:
         
         return True, accumulated_opacity  # Ray 끝까지 투명함 → 보임
     
-
-
+    
     def check_point_visibility(self, world_point, camera_position, tf_lut, opacity_threshold=0.95):
         """
         3D point가 현재 카메라에서 보이는지 ray-casting으로 확인 (벡터화 버전)
