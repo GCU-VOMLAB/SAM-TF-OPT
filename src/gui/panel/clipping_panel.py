@@ -280,6 +280,8 @@ class ClippingPanel(QGroupBox):
             
     def get_clipping_ranges(self):
         """현재 클리핑 범위 반환"""
+        print(f"🔍 [ClippingPanel] enable_checkbox.isChecked(): {self.enable_checkbox.isChecked()}")
+        print(f"🔍 [ClippingPanel] clipping_ranges: {self.clipping_ranges}")
         if not self.enable_checkbox.isChecked():
             return None
         return self.clipping_ranges.copy()

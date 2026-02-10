@@ -249,6 +249,7 @@ class VolumeRenderingMainWindow(QMainWindow):
 
     # --- SAM 관련 핸들러들 ---
     def on_mask(self, mask):
+
         if mask is None:
             self.statusBar().showMessage("SAM Result: No mask generated.")
             print("No mask result.")
@@ -294,6 +295,14 @@ class VolumeRenderingMainWindow(QMainWindow):
             # 2. 마스크 영역 샘플링
             y_idx, x_idx = np.where(mask > 0)
             stride = 5 # 성능을 위해 샘플링
+            
+
+            # [DEBUG] 추가
+            print(f"🔍 Mask Debug:")
+            print(f"   Mask shape: {mask.shape}")
+            print(f"   Total white pixels: {len(y_idx)}")
+            print(f"   After stride={stride}: {len(y_idx[::stride])}")
+
             coords = np.column_stack((x_idx[::stride]*sx, (h - y_idx[::stride])*sy))
 
             # 3. Feature Analysis 실행
@@ -305,48 +314,99 @@ class VolumeRenderingMainWindow(QMainWindow):
             
             # 현재 TF의 Opacity LUT 획득
             tf_lut = self.tf_panel.tf_widget.get_opacity_lut() 
+
+            # 클리핑 영역 가져오기
+            clipping_ranges = None
+            if self.tf_panel and hasattr(self.tf_panel, 'get_clipping_ranges'):
+                clipping_ranges = self.tf_panel.get_clipping_ranges()
+            print(f"📦 Clipping ranges: {clipping_ranges}")
             
             # ROI Voxel Profile 획득
-            results= analyzer.analyze_roi_profile(coords, tf_lut, peeling_depth=1, sample_mode="interval")
+            results= analyzer.analyze_roi_profile(coords, tf_lut, peeling_depth=1, sample_mode="interval", clipping_ranges=clipping_ranges)
             # - 'profiles': (N, M) 2D Array of intensity profiles (Zero-padded)
             # - 'target_indices': (N,) Indices of the target point in each profile
             # - 'picked_points': List of (x, y, z) world coordinates
             # - 'picked_intensities': List of intensity values at picked points
             # - 'target_range': (min, max) intensity range of targets
             
-            #TODO: 아마도 post-processing이 필요할 수도 있음
-            #지금도 이빨같은거 하면 다른 영역이 선택되기도 함
             if len(results.get('picked_intensities', [])) > 0:
-                # 시각적 확인을 위해 3D 마커 표시
-                self.rendering_panel.clear_3d_markers()
-                # #                     
-                # for p in results['picked_points'][::5]:  # 너무 많으면 렌더링 느려지므로 샘플링 // 전체 확인용 
-                #     self.rendering_panel.add_point_3d(p, "positive")                
-                # for p in results['picked_points']:  # 너무 많으면 렌더링 느려지므로 샘플링 // 전체 확인용 
-                #     self.rendering_panel.add_point_3d(p, "positive")
-
-                # 가운데 점 하나만 디버깅용 
-                from src.gui.dialogs.verification_dialog import PointVerificationDialog
-                indx = len(results.get('picked_points', []))//2
-                print(f"해당 지점 3D 좌표: {results['picked_points'][indx]}, Intensity: {results['picked_intensities'][indx]:.1f}, Depth: {results['picked_depths'][indx]:.1f}")
-            
-                self.rendering_panel.add_point_3d(results['picked_points'][indx], "positive")
-                PointVerificationDialog(self.volume_data, results['picked_points'][indx], self.voxel_spacing, parent=self).exec()
-
-                # 4. 통계 기반 최적화 준비
-                target_val = np.median(results['picked_intensities'])
-                min_v = min(results['picked_intensities'])
-                max_v = max(results['picked_intensities'])
-                print(f"mean intensity value in ROI: {np.mean(results['picked_intensities']):.1f}")
-                print(f"📊 ROI Feature: Median Value={target_val:.1f}, Count={len(results['picked_intensities'])}")
-
+                # ⭐⭐⭐ Intensity 필터링 ⭐⭐⭐
+                picked_points = results['picked_points']
+                picked_intensities = results['picked_intensities']
+                
+                target_median = np.median(picked_intensities)
+                target_std = np.std(picked_intensities)
+                
+                print(f"\n🎯 Intensity Filtering:")
+                print(f"   Original points: {len(picked_points)}")
+                print(f"   Median: {target_median:.1f}, Std: {target_std:.1f}")
+                
+                # ±1σ 범위만 유지
+                valid_mask = (
+                    (picked_intensities >= target_median - target_std) &
+                    (picked_intensities <= target_median + target_std)
+                )
+                
+                # 필터링된 결과
+                filtered_points = picked_points[valid_mask]
+                filtered_intensities = picked_intensities[valid_mask]
+                
+                print(f"   After ±1σ: {len(filtered_points)} points ({len(filtered_points)/len(picked_points)*100:.1f}%)")
+                
+                # 너무 많이 제거되면 완화
+                if len(filtered_points) < len(picked_points) * 0.3:
+                    print(f"   ⚠️ Too aggressive! Using ±3σ instead.")
+                    valid_mask = (
+                        (picked_intensities >= target_median - 3 * target_std) &
+                        (picked_intensities <= target_median + 3 * target_std)
+                    )
+                    filtered_points = picked_points[valid_mask]
+                    filtered_intensities = picked_intensities[valid_mask]
+                    print(f"   After ±3σ: {len(filtered_points)} points")
+                
+                # # ⭐ 시각화
+                # self.rendering_panel.clear_3d_markers()
+                
+                # # 일부만 표시 (성능)
+                for p in filtered_points[::10]:
+                    self.rendering_panel.add_point_3d(p, "positive")
+                
+                # ⭐⭐⭐ Ray directions 필터링 ⭐⭐⭐
+                filtered_ray_directions = None
+                if 'initial_ray_directions' in results and results['initial_ray_directions'] is not None:
+                    filtered_ray_directions = results['initial_ray_directions'][valid_mask]
+                
+                # ⭐⭐⭐ Profiles & target_indices 필터링 ⭐⭐⭐
+                filtered_profiles = None
+                filtered_target_indices = None
+                
+                if 'profiles' in results and results['profiles'] is not None:
+                    filtered_profiles = results['profiles'][valid_mask]
+                
+                if 'target_indices' in results and results['target_indices'] is not None:
+                    filtered_target_indices = results['target_indices'][valid_mask]
+                
+                # 통계
+                target_val = np.median(filtered_intensities)
+                min_v = np.min(filtered_intensities)
+                max_v = np.max(filtered_intensities)
+                
+                print(f"\n📊 Filtered ROI Feature:")
+                print(f"   Count: {len(filtered_intensities)}")
+                print(f"   Mean: {np.mean(filtered_intensities):.1f}")
+                print(f"   Median: {target_val:.1f}")
+                print(f"   Range: [{min_v:.1f}, {max_v:.1f}]")
+                
+                # ⭐ analyzer_results 구성 (모두 필터링된 데이터)
                 analyzer_results = {
-                    'profiles': results['profiles'],
-                    'target_indices': results['target_indices'],
+                    'profiles': filtered_profiles,  # ✅ 필터링됨!
+                    'target_indices': filtered_target_indices,  # ✅ 필터링됨!
                     'target_range': (min_v, max_v),
-                    'picked_points' : results['picked_points'],
+                    'picked_points': filtered_points,
+                    'initial_ray_directions': filtered_ray_directions,
                     "current_tf_nodes": self.tf_panel.tf_widget.get_nodes(),
                 }
+                
                 self.optimization_panel.set_analyzer_result(analyzer_results)
 
 
@@ -432,8 +492,7 @@ class VolumeRenderingMainWindow(QMainWindow):
             # - 'picked_intensities': List of intensity values at picked points
             # - 'target_range': (min, max) intensity range of targets
             
-            #TODO: 아마도 post-processing이 필요할 수도 있음
-            #지금도 이빨같은거 하면 다른 영역이 선택되기도 함
+
             if len(results.get('picked_intensities', [])) > 0:
                 # 시각적 확인을 위해 3D 마커 표시
                 self.rendering_panel.clear_3d_markers()
@@ -442,14 +501,6 @@ class VolumeRenderingMainWindow(QMainWindow):
                 #     self.rendering_panel.add_point_3d(p, "positive")                
                 # for p in results['picked_points'][::10]:  # 너무 많으면 렌더링 느려지므로 샘플링 // 전체 확인용 
                 #      self.rendering_panel.add_point_3d(p, "positive")
-
-                # 가운데 점 하나만 디버깅용 
-                # from src.gui.dialogs.verification_dialog import PointVerificationDialog
-                # indx = len(results.get('picked_points', []))//2
-                # print(f"해당 지점 3D 좌표: {results['picked_points'][indx]}, Intensity: {results['picked_intensities'][indx]:.1f}, Depth: {results['picked_depths'][indx]:.1f}")
-            
-                # self.rendering_panel.add_point_3d(results['picked_points'][indx], "positive")
-                # PointVerificationDialog(self.volume_data, results['picked_points'][indx], self.voxel_spacing, parent=self).exec()
 
                 # 4. 통계 기반 최적화 준비
                 target_val = np.median(results['picked_intensities'])
@@ -463,13 +514,13 @@ class VolumeRenderingMainWindow(QMainWindow):
                     'target_indices': results['target_indices'],
                     'target_range': (min_v, max_v),
                     'picked_points' : results['picked_points'],
+                    'initial_ray_directions': results.get('initial_ray_directions', None),  # ⭐ 추가
                     "current_tf_nodes": self.tf_panel.tf_widget.get_nodes(),
                 }
                 self.optimization_panel.set_text_analyzer_result(analyzer_results)
 
         except Exception as e:
             print(f"Feature Analysis Error: {e}")
-
 
     def on_sam_error(self, msg):
         print("SAM error:", msg)
@@ -545,9 +596,21 @@ class VolumeRenderingMainWindow(QMainWindow):
             projected_points_list,
             picked_points,
             text_selected,
-            projected_text_point_list
+            projected_text_point_list,
+            self.tf_panel.get_clipping_ranges()
         )
-        
+
+
+        # ⭐ Initial ray directions와 intensities 전달
+        if analyzer_data.get('initial_ray_directions') is not None:
+            self.opt_worker.initial_ray_directions = analyzer_data['initial_ray_directions']
+            print(f"✅ Initial ray directions set: {len(self.opt_worker.initial_ray_directions)} directions")
+
+        if analyzer_data.get('picked_intensities') is not None:
+            self.opt_worker.initial_intensities = analyzer_data['picked_intensities']
+            print(f"✅ Initial intensities set: {len(self.opt_worker.initial_intensities)} values")
+
+
         # ⭐⭐⭐ [핵심 수정] PyTorch 옵션 적용 ⭐⭐⭐
         use_pytorch = params.get('use_pytorch', False)
         if use_pytorch:
@@ -589,11 +652,24 @@ class VolumeRenderingMainWindow(QMainWindow):
                     spacing=spacing,
                     initial_nodes=initial_nodes,
                     camera_info=camera_info,
-                    feature_analyzer=feature_analyzer,  # ⭐ Ray-casting analyzer 전달
+                    feature_analyzer=feature_analyzer,
                     use_vtk_rendering=use_vtk_rendering,
-                    vtk_resolution=vtk_resolution
+                    vtk_resolution=vtk_resolution,
+                    target_range=analyzer_data.get('target_range'),  # ← 추가
+                    initial_ray_directions=analyzer_data.get('initial_ray_directions')  # ← 추가
                 )
                 self.opt_worker.use_pytorch = True
+                
+                # ⭐ PyTorch optimizer에도 initial data 전달
+                if hasattr(self.opt_worker, 'pytorch_optimizer') and self.opt_worker.pytorch_optimizer:
+                    if analyzer_data.get('initial_ray_directions') is not None:
+                        self.opt_worker.pytorch_optimizer.initial_ray_directions = analyzer_data['initial_ray_directions']
+                        print(f"   ✅ PyTorch: Initial ray directions set")
+                    
+                    if analyzer_data.get('picked_intensities') is not None:
+                        self.opt_worker.pytorch_optimizer.initial_intensities = analyzer_data['picked_intensities']
+                        print(f"   ✅ PyTorch: Initial intensities set")
+                
                 print("✅ PyTorch optimizer initialized with 3D points")
             except Exception as e:
                 print(f"❌ PyTorch initialization failed: {e}")
@@ -610,6 +686,9 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.opt_worker.finished.connect(self.opt_worker.deleteLater)
         self.opt_thread.finished.connect(self.opt_thread.deleteLater)
         
+        self.opt_worker.grid_samples_ready.connect(self.on_grid_samples_ready)
+
+
         self.opt_worker.renderer_ref = self.rendering_panel.vtk_renderer
         
         # ⭐ Feature Analyzer 전달 (visibility check용)
@@ -716,3 +795,11 @@ class VolumeRenderingMainWindow(QMainWindow):
         if hasattr(self, 'rendering_panel'):
             self.rendering_panel.cleanup()
         super().closeEvent(event)
+
+
+    def on_grid_samples_ready(self, grid_3d_points):
+        """Grid sampling된 포인트들을 파란색으로 3D 시각화"""
+        print(f"🔵 Visualizing {len(grid_3d_points)} grid sample points in blue")
+        
+        for p in grid_3d_points:
+            self.rendering_panel.add_point_3d(p, "grid")  # "grid" 타입으로 구분

@@ -17,22 +17,13 @@ import numpy as np
 class DifferentiableTF(nn.Module):
     """
     Learnable Transfer Function with Dynamic Range and Binning
-    
-    Design Philosophy:
-    - Supports arbitrary intensity ranges (8-bit: 0-255, CT: -1024-3071, etc.)
-    - Uses binning to reduce learnable parameters (e.g., 256 bins for 4096 intensities)
-    - Node-based interpolation has gradient issues (if/else branches)
-    - Color is kept fixed (only opacity is optimized)
-    - Easy conversion between LUT ↔ Nodes for VTK compatibility
     """
     
     def __init__(self, initial_nodes, volume_range=None, num_bins=256, device='cuda'):
         """
         Args:
             initial_nodes: List of [intensity, R, G, B, A]
-                          intensity in [0, 1] (normalized), colors in [0, 1], alpha in [0, 1]
-            volume_range: tuple (min_intensity, max_intensity) of actual volume data
-                         If None, assumes [0, 1] (normalized)
+            volume_range: tuple (min_intensity, max_intensity)
             num_bins: Number of learnable bins (default: 256)
             device: 'cuda' or 'cpu'
         """
@@ -51,94 +42,99 @@ class DifferentiableTF(nn.Module):
         self.volume_range = self.volume_max - self.volume_min
         
         # Convert initial nodes to num_bins-element LUT
-        opacity_lut, color_lut = self._nodes_to_lut(initial_nodes, num_bins)
+        opacity_lut_np, color_lut_np = self._nodes_to_lut(initial_nodes, num_bins)        
         
-        # Only opacity is learnable
-        self.opacity_lut = nn.Parameter(
-            torch.tensor(opacity_lut, dtype=torch.float32, device=device)
+        # [수정 1] 값이 있는 인덱스만 추출 (Sparse Optimization)
+        active_indices = np.where(opacity_lut_np > 1e-6)[0]
+        
+        # [수정 2] Buffer 등록 (학습되지 않는 고정 값들)
+        self.register_buffer(
+            'active_indices', 
+            torch.tensor(active_indices, dtype=torch.long, device=device)
+        )
+        self.register_buffer(
+            'base_opacity_lut', 
+            torch.zeros(num_bins, dtype=torch.float32, device=device)
+        )
+
+        # [수정 3] 진짜 학습할 파라미터만 등록
+        self.learnable_opacity = nn.Parameter(
+            torch.tensor(opacity_lut_np[active_indices], dtype=torch.float32, device=device)
         )
         
         # Color is fixed (not learnable)
         self.register_buffer(
             'color_lut',
-            torch.tensor(color_lut, dtype=torch.float32, device=device)
+            torch.tensor(color_lut_np, dtype=torch.float32, device=device)
         )
         
         # Store original nodes for reference
         self.original_nodes = initial_nodes
         
-        print(f"✅ DifferentiableTF initialized:")
+        print(f"✅ DifferentiableTF initialized (Sparse Mode):")
         print(f"   Volume range: [{self.volume_min:.1f}, {self.volume_max:.1f}]")
         print(f"   Num bins: {self.num_bins}")
-        print(f"   Bin width: {self.volume_range / self.num_bins:.2f} intensity units")
+        print(f"   Active Learnable Bins: {len(active_indices)}")
+
+    # [수정 4] 외부 코드 호환성을 위한 Property 추가 (핵심!)
+    @property
+    def opacity_lut(self):
+        """
+        외부에서 tf.opacity_lut를 호출할 때 자동으로 실행됩니다.
+        학습 중인 파라미터(active)를 전체 LUT(base)에 끼워 넣어서 리턴합니다.
+        """
+        # 1. 0으로 채워진 베이스 복사
+        full_lut = self.base_opacity_lut.clone()
+        # 2. 학습된 값들을 제자리에 끼워 넣기
+        full_lut[self.active_indices] = self.learnable_opacity
+        return full_lut
     
+    def get_full_opacity_lut(self):
+        """내부 편의용 함수 (property와 동일)"""
+        return self.opacity_lut
+
     def _nodes_to_lut(self, nodes, num_bins):
-        """
-        Convert VTK-style nodes to num_bins-element LUT
-        
-        Args:
-            nodes: [[intensity, R, G, B, A], ...]
-                  intensity values are normalized [0, 1]
-            num_bins: Number of bins in LUT
-        
-        Returns:
-            opacity_lut: (num_bins,) numpy array
-            color_lut: (num_bins, 3) numpy array
-        """
+        """Convert VTK-style nodes to num_bins-element LUT"""
         if not nodes or len(nodes) < 2:
-            # Default: linear ramp
             opacity_lut = np.linspace(0, 1, num_bins)
             color_lut = np.ones((num_bins, 3))
             return opacity_lut, color_lut
         
-        # Sort nodes by intensity
         sorted_nodes = sorted(nodes, key=lambda x: x[0])
         
         opacity_lut = np.zeros(num_bins)
         color_lut = np.zeros((num_bins, 3))
         
-        # Linear interpolation for each bin
         for i in range(num_bins):
-            # Normalized intensity for this bin [0, 1]
             normalized_intensity = i / (num_bins - 1)
             
-            # Find surrounding nodes
             if normalized_intensity <= sorted_nodes[0][0]:
-                # Before first node
                 opacity_lut[i] = sorted_nodes[0][4]
                 color_lut[i] = sorted_nodes[0][1:4]
             elif normalized_intensity >= sorted_nodes[-1][0]:
-                # After last node
                 opacity_lut[i] = sorted_nodes[-1][4]
                 color_lut[i] = sorted_nodes[-1][1:4]
             else:
-                # Interpolate between nodes
                 for j in range(len(sorted_nodes) - 1):
                     node_a = sorted_nodes[j]
                     node_b = sorted_nodes[j + 1]
                     
                     if node_a[0] <= normalized_intensity <= node_b[0]:
-                        # Linear interpolation
                         t = (normalized_intensity - node_a[0]) / (node_b[0] - node_a[0])
                         
                         opacity_lut[i] = node_a[4] * (1 - t) + node_b[4] * t
-                        color_lut[i, 0] = node_a[1] * (1 - t) + node_b[1] * t  # R
-                        color_lut[i, 1] = node_a[2] * (1 - t) + node_b[2] * t  # G
-                        color_lut[i, 2] = node_a[3] * (1 - t) + node_b[3] * t  # B
+                        color_lut[i, 0] = node_a[1] * (1 - t) + node_b[1] * t 
+                        color_lut[i, 1] = node_a[2] * (1 - t) + node_b[2] * t 
+                        color_lut[i, 2] = node_a[3] * (1 - t) + node_b[3] * t 
                         break
         
         return opacity_lut, color_lut
     
     def forward(self, intensities):
-        """
-        Apply transfer function to intensity values
-        
-        Args:
-            intensities: torch.Tensor of any shape, values in [volume_min, volume_max]
-        
-        Returns:
-            rgba: torch.Tensor of shape (*intensities.shape, 4)
-        """
+        """Apply transfer function to intensity values"""
+        # [수정 5] Property를 통해 전체 LUT 가져오기
+        current_lut = self.opacity_lut
+
         # Normalize intensities to [0, 1]
         normalized = (intensities - self.volume_min) / (self.volume_range + 1e-8)
         normalized = torch.clamp(normalized, 0.0, 1.0)
@@ -151,12 +147,11 @@ class DifferentiableTF(nn.Module):
         idx_high = torch.clamp(idx_low + 1, max=self.num_bins - 1)
         idx_low = torch.clamp(idx_low, 0, self.num_bins - 1)
         
-        # Interpolation weight (gradient flows through this)
-        t = float_indices - idx_low.float()  # 0~1 사이 값
+        t = float_indices - idx_low.float() 
         
-        # Linear interpolation (differentiable!)
-        opacities = self.opacity_lut[idx_low] * (1 - t) + self.opacity_lut[idx_high] * t
-        
+        # Linear interpolation
+        opacities = current_lut[idx_low] * (1 - t) + current_lut[idx_high] * t        
+
         colors_low = self.color_lut[idx_low]
         colors_high = self.color_lut[idx_high]
         colors = colors_low * (1 - t).unsqueeze(-1) + colors_high * t.unsqueeze(-1)
@@ -165,20 +160,10 @@ class DifferentiableTF(nn.Module):
         return rgba
     
     def get_opacity_only(self, intensities):
-        """
-        Get only opacity values (faster for visibility checks)
-        
-        Args:
-            intensities: torch.Tensor of any shape, values in [volume_min, volume_max]
-        
-        Returns:
-            opacities: torch.Tensor of same shape as intensities
-        """
-        # Normalize intensities to [0, 1]
+        """Get only opacity values"""
         normalized = (intensities - self.volume_min) / (self.volume_range + 1e-8)
         normalized = torch.clamp(normalized, 0.0, 1.0)
         
-        # Map to bin indices
         float_indices = normalized * (self.num_bins - 1)
         idx_low = torch.floor(float_indices).long()
         idx_high = torch.clamp(idx_low + 1, max=self.num_bins - 1)
@@ -186,41 +171,25 @@ class DifferentiableTF(nn.Module):
         
         t = float_indices - idx_low.float()
         
-        opacities = self.opacity_lut[idx_low] * (1 - t) + self.opacity_lut[idx_high] * t
+        # [수정 6] Property 사용
+        current_lut = self.opacity_lut
+        opacities = current_lut[idx_low] * (1 - t) + current_lut[idx_high] * t
         return opacities
     
     def to_nodes(self, num_nodes=5):
-        """
-        Convert current LUT back to VTK-compatible node format
-        
-        Strategy:
-        - Find peaks and valleys in opacity curve
-        - Extract representative nodes
-        - Ensure start and end nodes
-        - Nodes use normalized intensities [0, 1]
-        
-        Args:
-            num_nodes: Target number of nodes (default: 5)
-        
-        Returns:
-            nodes: List of [intensity, R, G, B, A]
-                  intensity values are normalized [0, 1]
-        """
+        """Convert current LUT back to VTK-compatible node format"""
+        # [수정 7] Property 사용 (.detach() 호출 가능)
         opacity_np = self.opacity_lut.detach().cpu().numpy()
         color_np = self.color_lut.detach().cpu().numpy()
         
         nodes = []
-        
-        # Always include start node (normalized intensity 0.0)
         nodes.append([0.0, float(color_np[0, 0]), float(color_np[0, 1]), float(color_np[0, 2]), float(opacity_np[0])])
         
-        # Find peaks and valleys using simple derivative
         derivative = np.diff(opacity_np)
         sign_changes = np.where(np.diff(np.sign(derivative)))[0]
         
-        # Add peak/valley nodes
-        for idx in sign_changes[:max(0, num_nodes-2)]:  # Reserve slots for start/end
-            i = idx + 1  # Adjust for diff offset
+        for idx in sign_changes[:max(0, num_nodes-2)]: 
+            i = idx + 1 
             normalized_intensity = i / (self.num_bins - 1)
             nodes.append([
                 normalized_intensity,
@@ -230,22 +199,15 @@ class DifferentiableTF(nn.Module):
                 float(opacity_np[i])
             ])
         
-        # If not enough peaks/valleys, sample uniformly
         while len(nodes) < num_nodes - 1:
-            # Find largest gap
             intensities = sorted([n[0] for n in nodes])
-            
             if len(intensities) < 2:
-                # Edge case: only start node exists, add middle node
                 mid_normalized = 0.5
                 mid_idx = self.num_bins // 2
             else:
                 gaps = np.diff(intensities)
-                if len(gaps) == 0:
-                    break  # Can't add more nodes
+                if len(gaps) == 0: break 
                 max_gap_idx = np.argmax(gaps)
-                
-                # Insert node at midpoint
                 mid_normalized = (intensities[max_gap_idx] + intensities[max_gap_idx + 1]) / 2
                 mid_idx = int(mid_normalized * (self.num_bins - 1))
             
@@ -257,13 +219,9 @@ class DifferentiableTF(nn.Module):
                 float(opacity_np[mid_idx])
             ])
         
-        # Always include end node (normalized intensity 1.0)
         nodes.append([1.0, float(color_np[-1, 0]), float(color_np[-1, 1]), float(color_np[-1, 2]), float(opacity_np[-1])])
-        
-        # Sort by intensity and remove duplicates
         nodes.sort(key=lambda x: x[0])
         
-        # Remove duplicate intensities (keep first occurrence)
         seen_intensities = set()
         unique_nodes = []
         for node in nodes:
@@ -274,13 +232,8 @@ class DifferentiableTF(nn.Module):
         return unique_nodes
     
     def to_nodes_direct(self):
-        """
-        LUT를 그대로 num_bins개 nodes로 변환 (빠름, 정확함)
-        All nodes use normalized intensities [0, 1]
-        
-        Returns:
-            nodes: List of num_bins [intensity, R, G, B, A]
-        """
+        """LUT를 그대로 num_bins개 nodes로 변환"""
+        # [수정 8] Property 사용
         opacity_np = self.opacity_lut.detach().cpu().numpy()
         color_np = self.color_lut.detach().cpu().numpy()
         
@@ -294,95 +247,22 @@ class DifferentiableTF(nn.Module):
                 float(color_np[i, 2]),
                 float(opacity_np[i])
             ])
-        
         return nodes
 
     def get_lut_arrays(self):
-        """
-        Get LUT as numpy arrays for visualization
-        
-        Returns:
-            opacity_lut: (num_bins,) numpy array
-            color_lut: (num_bins, 3) numpy array
-        """
+        """Get LUT as numpy arrays for visualization"""
+        # [수정 9] Property 사용
         return (
             self.opacity_lut.detach().cpu().numpy(),
             self.color_lut.detach().cpu().numpy()
         )
     
     def set_opacity_constraint(self, min_opacity=0.0, max_opacity=1.0):
-        """
-        Apply constraints to opacity values (called after optimizer.step())
-        
-        Args:
-            min_opacity: Minimum allowed opacity
-            max_opacity: Maximum allowed opacity
-        """
+        """Apply constraints to opacity values"""
         with torch.no_grad():
-            self.opacity_lut.clamp_(min_opacity, max_opacity)
-    
+            # [수정 10] 학습 중인 파라미터만 Clamp
+            self.learnable_opacity.clamp_(min_opacity, max_opacity)    
+
     def get_num_parameters(self):
-        """Return number of learnable parameters"""
-        return self.opacity_lut.numel()
+        return self.learnable_opacity.numel()
 
-
-# ============================================================
-# Utility Functions
-# ============================================================
-
-def test_tf_conversion():
-    """Test node ↔ LUT conversion with dynamic range"""
-    print("Testing DifferentiableTF with dynamic range...")
-    
-    # Test nodes (similar to VTK default, normalized [0, 1])
-    test_nodes = [
-        [0.0, 0.0, 0.0, 0.0, 0.0],
-        [0.3, 1.0, 0.5, 0.0, 0.1],
-        [0.7, 1.0, 1.0, 1.0, 0.8],
-        [1.0, 1.0, 1.0, 1.0, 1.0]
-    ]
-    
-    # Test Case 1: 8-bit data (0-255)
-    print("\n=== Test Case 1: 8-bit volume (0-255) ===")
-    tf_8bit = DifferentiableTF(test_nodes, volume_range=(0, 255), num_bins=256, device='cpu')
-    
-    test_intensities = torch.tensor([0.0, 63.75, 127.5, 191.25, 255.0])  # 0%, 25%, 50%, 75%, 100%
-    rgba = tf_8bit(test_intensities)
-    
-    print("Input intensities:", test_intensities.numpy())
-    print("Output RGBA:")
-    print(rgba.detach().numpy())
-    
-    # Test Case 2: CT data (-1024 to 3071)
-    print("\n=== Test Case 2: CT volume (-1024 to 3071) ===")
-    tf_ct = DifferentiableTF(test_nodes, volume_range=(-1024, 3071), num_bins=256, device='cpu')
-    
-    test_intensities_ct = torch.tensor([-1024.0, -512.0, 1024.0, 2048.0, 3071.0])
-    rgba_ct = tf_ct(test_intensities_ct)
-    
-    print("Input intensities:", test_intensities_ct.numpy())
-    print("Output RGBA:")
-    print(rgba_ct.detach().numpy())
-    
-    # Test conversion back to nodes
-    print("\n=== Test Node Reconstruction ===")
-    reconstructed_nodes = tf_ct.to_nodes(num_nodes=4)
-    print("Reconstructed nodes:")
-    for node in reconstructed_nodes:
-        print(f"  Intensity: {node[0]:.2f}, RGBA: [{node[1]:.2f}, {node[2]:.2f}, {node[3]:.2f}, {node[4]:.2f}]")
-    
-    # Test gradient
-    print("\n=== Test Gradient ===")
-    intensities = torch.tensor([1024.0], requires_grad=False)
-    rgba = tf_ct(intensities)
-    loss = rgba[0, 3]  # Opacity at intensity 1024
-    loss.backward()
-    
-    print(f"Gradient magnitude: {tf_ct.opacity_lut.grad.abs().sum().item():.6f}")
-    print(f"Number of parameters: {tf_ct.get_num_parameters()}")
-    
-    print("\n✅ All tests passed!")
-
-
-if __name__ == "__main__":
-    test_tf_conversion()

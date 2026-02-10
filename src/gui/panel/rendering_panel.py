@@ -443,8 +443,12 @@ class RenderingPanel(BasePanel):
         # 색상 설정 (Pos: 파랑, Neg: 빨강)
         if p_type == "positive":
             actor.GetProperty().SetColor(0.0, 1.0, 0.0) # Green for clarity
+        elif p_type == "grid":
+            actor.GetProperty().SetColor(0.0, 0.0, 1.0) # Blue for grid samples
         else:
             actor.GetProperty().SetColor(1.0, 0.0, 0.0)
+
+            
             
         # 3. 렌더러에 추가 및 저장 (나중에 삭제를 위해)
         self.vtk_renderer.renderer.AddActor(actor)

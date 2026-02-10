@@ -37,13 +37,13 @@ class TransferFunctionPanel(BasePanel):
     clipping_changed = pyqtSignal(str, float, float)
     clipping_enabled_changed = pyqtSignal(bool)
 
-    def __init__(self):
-        super().__init__("Transfer Function", collapsible=False)
-        
+    def __init__(self):        
         self.rendering_panel = None
         self.clipping_panel = None
         self.global_tf = None
         self.volume_data = None
+        super().__init__("Transfer Function", collapsible=False)
+
         
     def setup_content(self):
         """내용 설정"""

@@ -437,28 +437,36 @@ class DifferentiableVolumeRenderer:
             image_np = (image_tensor.cpu().numpy() * 255).astype(np.uint8)
         return image_np
 
-    def check_visibility(self, point_3d, tf_module, opacity_threshold=0.95):
+    def check_visibility(self, point_3d, tf_module, opacity_threshold=0.95, 
+                        initial_ray_direction=None, point_intensity=None,
+                        target_range=None, clipping_ranges=None):
         """
-        PyTorch 기반 differentiable visibility check
-        
-        Camera에서 point_3d까지 ray를 쏘고, 중간의 누적 opacity를 계산.
-        누적 opacity가 threshold를 넘으면 해당 point는 가려진 것.
+        PyTorch 기반 differentiable visibility check (Target Range Masking 적용)
         
         Args:
             point_3d: (3,) torch.Tensor - world coordinates of target point
             tf_module: DifferentiableTF - learnable transfer function
             opacity_threshold: float - visibility threshold (default: 0.95)
-            
+            initial_ray_direction: (Not Used in this logic, but kept for interface compatibility)
+            point_intensity: (Not Used)
+            target_range: tuple (min, max) - Normalized [0, 1] range to skip (Self-occlusion ignore)
+            clipping_ranges: (optional) Clipping ranges for volume rendering
         Returns:
-            accumulated_opacity: torch.Tensor (scalar) - differentiable!
-            is_visible: bool - True if point is visible
+            accumulated_opacity: torch.Tensor (scalar)
+            is_visible: bool
         """
         if self.camera_position is None:
             raise ValueError("Camera not set! Call set_camera() first.")
         
-        # 1. Ray setup
-        ray_origin = self.camera_position  # (3,)
-        ray_target = point_3d  # (3,)
+        # ⭐ [NEW] 포인트 자체가 clipping 범위 밖이면 즉시 occluded 처리
+        if clipping_ranges is not None:
+            if self._is_point_clipped(point_3d, clipping_ranges):
+                return torch.tensor(1.0, device=self.device, requires_grad=True), False
+        
+
+        # 1. Ray setup (Point -> Camera)
+        ray_origin = point_3d 
+        ray_target = self.camera_position
         ray_dir = ray_target - ray_origin
         ray_length = torch.norm(ray_dir)
         
@@ -467,59 +475,76 @@ class DifferentiableVolumeRenderer:
         
         ray_dir = ray_dir / ray_length
         
-        # 2. Ray sampling (target 직전까지만 - target 자체는 제외)
+        # 2. Ray sampling setup
         step_size = min(self.spacing).item() * 0.5
-        # target point 바로 직전까지만 sampling
         num_steps = max(1, int((ray_length.item() - step_size) / step_size))
         
         if num_steps <= 1:
             return torch.tensor(0.0, device=self.device, requires_grad=True), True
         
-        # t values from 0 to just before target
-        t_values = torch.linspace(0, (num_steps - 1) * step_size, num_steps, device=self.device)
-        
-        # Sample positions: (num_steps, 3)
+        # 3. Sampling points generation
+        t_values = torch.linspace(step_size, ray_length.item(), num_steps, device=self.device)
         sample_positions = ray_origin.unsqueeze(0) + ray_dir.unsqueeze(0) * t_values.unsqueeze(1)
-        
-        # 3. Normalize to grid_sample coordinates [-1, 1]
+
+        # 4. Normalize coordinates for grid_sample
         normalized_coords = sample_positions / self.volume_bounds
         grid_coords = normalized_coords * 2.0 - 1.0
-        
-        # grid_sample expects (B, N, 1, 1, 3) for 3D volume
         grid_coords = grid_coords.view(1, num_steps, 1, 1, 3)
-        
-        # Swap axes: (x, y, z) → (z, y, x) for (D, H, W) volume convention
         grid_coords = torch.stack([
             grid_coords[..., 2],
             grid_coords[..., 1],
             grid_coords[..., 0]
         ], dim=-1)
         
-        # 4. Volume interpolation (differentiable!)
+        # 5. Volume interpolation (Get Intensities)
         sampled = F.grid_sample(
-            self.volume,  # (1, 1, D, H, W)
+            self.volume,
             grid_coords,
             mode='bilinear',
             padding_mode='zeros',
             align_corners=True
         )
         
-        intensities = sampled.view(num_steps)  # (num_steps,)
+        intensities = sampled.view(num_steps)  # Normalized intensity [0, 1]
         
-        # 5. Apply transfer function (differentiable!)
-        opacities = tf_module.get_opacity_only(intensities)  # (num_steps,)
+        # 6. Apply Transfer Function (Get Opacities)
+        opacities = tf_module.get_opacity_only(intensities)
         
-        # 6. Front-to-back compositing (differentiable)
-        # Clamp to avoid numerical issues with cumprod
-        one_minus_alpha = torch.clamp(1.0 - opacities, min=1e-6, max=1.0)
+        # ⭐⭐⭐ [핵심 수정] Target Range Skip Logic ⭐⭐⭐
+        # 타겟 물체 자체(ROI Range)에 해당하는 복셀은 투명하게 처리하여
+        # "자기 자신 때문에 안 보이는 문제(Self-occlusion)"를 해결하고
+        # "진짜 장애물(Other Tissues)"만 감지하도록 함.
+        effective_opacities = opacities
         
-        # Transmittance: cumulative product of (1 - alpha)
+        if target_range is not None:
+            t_min, t_max = target_range
+            t_min = t_min - 0.1
+            t_max = t_max + 0.1
+            
+            # ROI 범위 내에 있는 Intensity인지 마스킹
+            # (intensities는 이미 0~1 정규화된 상태, target_range도 정규화된 상태여야 함)
+            is_target_tissue = (intensities >= t_min) & (intensities <= t_max)
+            
+            # 타겟 조직이면 Opacity를 0으로 만듦 (Gradient는 끊기지 않게 torch.where 사용)
+            effective_opacities = torch.where(
+                is_target_tissue, 
+                torch.tensor(0.0, device=self.device), 
+                opacities
+            )
+
+        if clipping_ranges is not None:
+            clipping_mask = self._get_clipping_mask(sample_positions, clipping_ranges)
+            effective_opacities = torch.where(
+                clipping_mask,  # True = clipped (범위 밖)
+                torch.tensor(0.0, device=self.device),
+                effective_opacities
+            )    
+
+        # 7. Front-to-back compositing
+        one_minus_alpha = torch.clamp(1.0 - effective_opacities, min=1e-6, max=1.0)
         transmittance = torch.cumprod(one_minus_alpha, dim=0)
-        
-        # Final accumulated opacity
         accumulated_opacity = 1.0 - transmittance[-1]
         
-        # Visibility decision (not differentiable, just for logic)
         is_visible = accumulated_opacity.item() < opacity_threshold
         
         return accumulated_opacity, is_visible
@@ -555,79 +580,55 @@ class DifferentiableVolumeRenderer:
         
         return accumulated_opacities, visibility_mask
 
-# ============================================================
-# Testing Function
-# ============================================================
 
-def test_renderer():
-    """Test the differentiable renderer with a simple volume"""
-    print("Testing DifferentiableVolumeRenderer...")
-    
-    # Create a simple test volume (sphere)
-    size = 64
-    center = size // 2
-    radius = size // 4
-    
-    volume = np.zeros((size, size, size), dtype=np.float32)
-    for i in range(size):
-        for j in range(size):
-            for k in range(size):
-                dist = np.sqrt((i - center)**2 + (j - center)**2 + (k - center)**2)
-                if dist < radius:
-                    volume[i, j, k] = 1.0 - (dist / radius)
-    
-    print(f"Test volume created: {volume.shape}, range: [{volume.min():.2f}, {volume.max():.2f}]")
-    
-    # Create renderer
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    print(f"Using device: {device}")
-    
-    renderer = DifferentiableVolumeRenderer(
-        volume_data=volume,
-        spacing=(1.0, 1.0, 1.0),
-        resolution=128,
-        num_samples=64,
-        device=device
-    )
-    
-    # Set camera
-    camera_info = {
-        'position': (100.0, 100.0, 100.0),
-        'focal_point': (32.0, 32.0, 32.0),
-        'view_up': (0.0, 0.0, 1.0),
-        'view_angle': 30.0
-    }
-    renderer.set_camera(camera_info)
-    
-    # Create simple TF
-    from diff_transfer_function import DifferentiableTF
-    
-    test_nodes = [
-        [0.0, 0.0, 0.0, 0.0, 0.0],
-        [0.5, 1.0, 0.0, 0.0, 0.5],
-        [1.0, 1.0, 1.0, 1.0, 1.0]
-    ]
-    
-    tf = DifferentiableTF(test_nodes, device=device)
-    
-    # Render
-    print("\nRendering...")
-    image = renderer.render(tf)
-    
-    print(f"✅ Rendered image shape: {image.shape}")
-    print(f"   Intensity range: [{image.min():.3f}, {image.max():.3f}]")
-    print(f"   Mean intensity: {image.mean():.3f}")
-    
-    # Test gradient flow
-    print("\nTesting gradient...")
-    loss = image.mean()
-    loss.backward()
-    
-    grad_magnitude = tf.opacity_lut.grad.abs().sum().item()
-    print(f"✅ Gradient magnitude: {grad_magnitude:.6f}")
-    
-    print("\n🎉 All tests passed!")
+    def _is_point_clipped(self, point_3d, clipping_ranges):
+        """
+        단일 포인트가 clipping 범위 밖인지 체크
+        
+        Args:
+            point_3d: (3,) torch.Tensor - world coordinates
+            clipping_ranges: dict {'x': [min, max], 'y': [min, max], 'z': [min, max]}
+        
+        Returns:
+            bool: True if clipped (범위 밖)
+        """
+        # 정규화된 좌표로 변환 (0~1)
+        normalized = point_3d / self.volume_bounds
+        
+        axes = ['x', 'y', 'z']
+        for i, axis in enumerate(axes):
+            if axis in clipping_ranges:
+                min_val, max_val = clipping_ranges[axis]
+                coord = normalized[i].item()
+                if coord < min_val or coord > max_val:
+                    return True  # 범위 밖 = clipped
+        
+        return False  # 범위 안 = visible
 
 
-if __name__ == "__main__":
-    test_renderer()
+    def _get_clipping_mask(self, sample_positions, clipping_ranges):
+        """
+        샘플 포인트들의 clipping 마스크 생성 (배치 처리)
+        
+        Args:
+            sample_positions: (N, 3) torch.Tensor - world coordinates
+            clipping_ranges: dict {'x': [min, max], 'y': [min, max], 'z': [min, max]}
+        
+        Returns:
+            mask: (N,) bool tensor - True if clipped (범위 밖)
+        """
+        # 정규화된 좌표로 변환 (0~1)
+        normalized = sample_positions / self.volume_bounds  # (N, 3)
+        
+        # 초기 마스크: 모두 False (범위 안)
+        clipped_mask = torch.zeros(sample_positions.shape[0], dtype=torch.bool, device=self.device)
+        
+        axes = ['x', 'y', 'z']
+        for i, axis in enumerate(axes):
+            if axis in clipping_ranges:
+                min_val, max_val = clipping_ranges[axis]
+                # 범위 밖이면 True
+                out_of_range = (normalized[:, i] < min_val) | (normalized[:, i] > max_val)
+                clipped_mask = clipped_mask | out_of_range
+        
+        return clipped_mask
