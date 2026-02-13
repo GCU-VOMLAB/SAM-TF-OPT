@@ -100,8 +100,19 @@ class SAMService(QObject):
         self._thread.start()
 
     def shutdown(self):
+        """안전한 스레드 종료"""
+        print("🔄 Requesting SAM thread termination...")
+        
+        # 스레드에 종료 요청
         self._thread.quit()
-        self._thread.wait()
+        
+        # 최대 3초 대기
+        if not self._thread.wait(3000):
+            print("⚠️ SAM thread did not quit gracefully, forcing termination")
+            self._thread.terminate()
+            self._thread.wait()
+        
+        print("✅ SAM thread terminated")
 
     def load_async(self):
         self._req_load.emit()

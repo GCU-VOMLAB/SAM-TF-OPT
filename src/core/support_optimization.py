@@ -81,7 +81,15 @@ class OptimizationWorker(QObject):
         from src.core.diff_optimizer import DiffOptimizer
         import torch
         
-        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        # M1/M2 GPU 지원
+        if torch.backends.mps.is_available():
+            device = 'mps'
+        elif torch.cuda.is_available():
+            device = 'cuda'
+        else:
+            device = 'cpu'
+        
+        print(f"🔧 Optimizer using device: {device}")
         
         self.pytorch_optimizer = DiffOptimizer(
             volume_data=volume_data,

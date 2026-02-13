@@ -829,6 +829,19 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.rendering_panel.set_clipping_enabled(enabled)
 
     def closeEvent(self, event):
+        """애플리케이션 종료 시 안전한 정리"""
+        # 1. 최적화 스레드가 실행 중이면 중단 요청
+        if hasattr(self, 'opt_thread') and self.opt_thread.isRunning():
+            self.opt_thread.quit()
+            if not self.opt_thread.wait(3000):  # 3초 대기
+                self.opt_thread.terminate()
+                self.opt_thread.wait()
+        
+        # 2. SAM 서비스 종료 (QThread 정리)
+        if hasattr(self, 'sam_model'):
+            self.sam_model.shutdown()
+        
+        # 3. VTK 렌더링 정리
         if hasattr(self, 'rendering_panel'):
             self.rendering_panel.cleanup()
         super().closeEvent(event)

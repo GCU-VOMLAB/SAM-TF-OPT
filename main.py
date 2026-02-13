@@ -58,8 +58,17 @@ def main():
     window = VolumeRenderingMainWindow()
     window.show()
     
-    # 이벤트 루프 실행
-    return app.exec()
+    try:
+        exit_code = app.exec()
+    except KeyboardInterrupt:
+        print("\n⚠️ Keyboard interrupt detected")
+        exit_code = 0
+    finally:
+        # 강제 가비지 컬렉션
+        import gc
+        gc.collect()
+    
+    return exit_code
 
 def clear_python_cache():
     """Python 캐시 파일들 정리"""

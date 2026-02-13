@@ -8,11 +8,17 @@ class SAMWrapper:
     def __init__(self):
         self.model = None
         self.processor = None
-        # [NEW] 텍스트 전용 모델/프로세서 추가
         self.text_model = None
         self.text_processor = None
         
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        # M1/M2 GPU 지원 추가
+        if torch.backends.mps.is_available():
+            self.device = "mps"
+        elif torch.cuda.is_available():
+            self.device = "cuda"
+        else:
+            self.device = "cpu"
+        
         self.is_loaded = False
         self.is_text_loaded = False  # [NEW] 텍스트 모델 로드 상태
 
@@ -30,7 +36,6 @@ class SAMWrapper:
             
             # ✅ 1단계: 로컬 캐시 확인
             try:
-                print("🔍 Checking local cache...")
                 self.model = Sam3TrackerModel.from_pretrained(
                     model_name,
                     local_files_only=True
@@ -262,4 +267,6 @@ class SAMWrapper:
         """메모리 정리 헬퍼 메서드"""
         if self.device == "cuda":
             torch.cuda.empty_cache()
+        elif self.device == "mps":
+            torch.mps.empty_cache()
         gc.collect()
