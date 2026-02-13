@@ -23,6 +23,7 @@ class FilePanel(BasePanel):
         self.volume_loader = VolumeLoader() 
         self.volume_data = None
         self.voxel_spacing = (1.0, 1.0, 1.0)
+        self.volume_name = None
         
     def setup_content(self):
         """내용 설정"""
@@ -88,6 +89,7 @@ class FilePanel(BasePanel):
             
             # 정보 업데이트
             filename = os.path.basename(file_path)
+            self.volume_name = filename
             shape = self.volume_data.shape
             spacing = self.voxel_spacing
             self.info_label.setText(

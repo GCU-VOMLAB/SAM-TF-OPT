@@ -22,6 +22,7 @@ from src.core.support_sam import SAMService
 from src.core.feature_analyzer import FeatureAnalyzer
 from src.core.tf_optimizer import TFOptimizer
 from src.core.support_optimization import OptimizationWorker
+from src.core.utils.tf_utils import find_target_range_from_tents
 
 class VolumeRenderingMainWindow(QMainWindow):
     """간결화된 메인 윈도우 - Standard 렌더링 및 SAM 최적화 지원"""
@@ -187,6 +188,7 @@ class VolumeRenderingMainWindow(QMainWindow):
         if not image_path:
             self.statusBar().showMessage("Error: Failed to capture screenshot.")
             return
+        self.last_captured_image_path = image_path  # ⭐ NEW: color reference용 저장
 
         # 2. 이미지 높이 구하기 (좌표 변환용)
         # 이미지 파일에서 읽거나 렌더러에서 가져옴
@@ -280,6 +282,7 @@ class VolumeRenderingMainWindow(QMainWindow):
         except Exception as e:
             print(f"❌ Failed to save mask: {e}")
             self.statusBar().showMessage("Error saving mask file.")
+
         # ---------------------------------------------------------
         # 2. UI 시각화 (기존 로직)
         # ---------------------------------------------------------
@@ -295,7 +298,6 @@ class VolumeRenderingMainWindow(QMainWindow):
             # 2. 마스크 영역 샘플링
             y_idx, x_idx = np.where(mask > 0)
             stride = 5 # 성능을 위해 샘플링
-            
 
             # [DEBUG] 추가
             print(f"🔍 Mask Debug:")
@@ -368,8 +370,8 @@ class VolumeRenderingMainWindow(QMainWindow):
                 # self.rendering_panel.clear_3d_markers()
                 
                 # # 일부만 표시 (성능)
-                for p in filtered_points[::10]:
-                    self.rendering_panel.add_point_3d(p, "positive")
+                # for p in filtered_points[::10]:
+                #     self.rendering_panel.add_point_3d(p, "positive")
                 
                 # ⭐⭐⭐ Ray directions 필터링 ⭐⭐⭐
                 filtered_ray_directions = None
@@ -388,23 +390,67 @@ class VolumeRenderingMainWindow(QMainWindow):
                 
                 # 통계
                 target_val = np.median(filtered_intensities)
-                min_v = np.min(filtered_intensities)
-                max_v = np.max(filtered_intensities)
+
+                # TF tent 기반 target_range 계산
+                current_tf_nodes = self.tf_panel.tf_widget.get_nodes()
+                volume_range = (self.volume_data.min(), self.volume_data.max())
+                min_v, max_v = find_target_range_from_tents(
+                    filtered_intensities, 
+                    current_tf_nodes, 
+                    volume_range=volume_range
+                )
                 
                 print(f"\n📊 Filtered ROI Feature:")
                 print(f"   Count: {len(filtered_intensities)}")
-                print(f"   Mean: {np.mean(filtered_intensities):.1f}")
-                print(f"   Median: {target_val:.1f}")
-                print(f"   Range: [{min_v:.1f}, {max_v:.1f}]")
+                print(f"   Mean: {np.mean(filtered_intensities):.5f}")
+                print(f"   Median: {target_val:.5f}")
+                print(f"   Range: [{min_v:.5f}, {max_v:.5f}]")
                 
+                # ⭐⭐⭐ [NEW] Color Reference 계산 (LAB 색공간) ⭐⭐⭐
+                try:
+                    import kornia
+                    import torch
+                    
+                    # on_check_sam()에서 저장해둔 캡처 이미지 사용
+                    captured_image_path = getattr(self, 'last_captured_image_path', None)
+                    if captured_image_path is None:
+                        raise ValueError("No captured image path available")
+                    
+                    captured_image = np.array(Image.open(captured_image_path).convert('RGB')) / 255.0
+                    mask_bool = mask > 0
+                    
+                    # RGB → LAB 변환
+                    rgb_tensor = torch.tensor(captured_image, dtype=torch.float32).permute(2, 0, 1).unsqueeze(0)  # (1,3,H,W)
+                    lab_tensor = kornia.color.rgb_to_lab(rgb_tensor)  # (1,3,H,W)
+                    lab_image = lab_tensor.squeeze(0).permute(1, 2, 0).numpy()  # (H,W,3)
+                    
+                    masked_pixels = lab_image[mask_bool]
+                    
+                    if len(masked_pixels) > 0:
+                        color_reference = {
+                            'mean': torch.tensor(np.mean(masked_pixels, axis=0).astype(np.float32)),
+                            'std': torch.tensor(np.std(masked_pixels, axis=0).astype(np.float32)),
+                            'source_resolution': (h, w)
+                        }
+                        print(f"🎨 Color Reference Computed (LAB):")
+                        print(f"   Mean LAB: [L:{color_reference['mean'][0]:.3f}, a:{color_reference['mean'][1]:.3f}, b:{color_reference['mean'][2]:.3f}]")
+                        print(f"   Std LAB: [L:{color_reference['std'][0]:.3f}, a:{color_reference['std'][1]:.3f}, b:{color_reference['std'][2]:.3f}]")
+                    else:
+                        color_reference = None
+                        print("⚠️ No pixels in mask for color reference")
+                except Exception as e:
+                    print(f"⚠️ Color reference computation failed: {e}")
+                    color_reference = None
+
                 # ⭐ analyzer_results 구성 (모두 필터링된 데이터)
                 analyzer_results = {
-                    'profiles': filtered_profiles,  # ✅ 필터링됨!
-                    'target_indices': filtered_target_indices,  # ✅ 필터링됨!
+                    'profiles': filtered_profiles,
+                    'target_indices': filtered_target_indices,
                     'target_range': (min_v, max_v),
                     'picked_points': filtered_points,
                     'initial_ray_directions': filtered_ray_directions,
                     "current_tf_nodes": self.tf_panel.tf_widget.get_nodes(),
+                    'color_reference': color_reference,  # ⭐ NEW!
                 }
                 
                 self.optimization_panel.set_analyzer_result(analyzer_results)
@@ -536,7 +582,7 @@ class VolumeRenderingMainWindow(QMainWindow):
 
         # ⭐ 3D world coordinates (초기 picks)
         picked_points = analyzer_data.get('picked_points', [])
-        text_picked_points = text_analyzer_data.get('picked_points', []) if text_analyzer_data else []  # ⭐ 이미 수정됨
+        text_picked_points = text_analyzer_data.get('picked_points', []) if text_analyzer_data else []
 
         
         # 2. RenderingPanel에 Projection 요청 (Controller 역할)
@@ -554,15 +600,17 @@ class VolumeRenderingMainWindow(QMainWindow):
         
         # 3. 데이터 패키징
         gt_mask = proj_data['binary_mask']
-        gt_text_mask = text_proj_data['binary_mask'] if text_proj_data else None  # ⭐ 수정
+        gt_text_mask = text_proj_data['binary_mask'] if text_proj_data else None
         projected_points_list = [p['pixel_pos'] for p in proj_data['projected_points']]
-        projected_text_point_list = [p['pixel_pos'] for p in text_proj_data['projected_points']] if text_proj_data else []  # ⭐ 수정
+        projected_text_point_list = [p['pixel_pos'] for p in text_proj_data['projected_points']] if text_proj_data else []
 
         # select random single point for verification
         if len(projected_points_list) > 1:
             import random
             selected = random.choice(projected_points_list)
             print(f"투영된 클릭 포인트 중 랜덤 선택: {selected}")
+        else:
+            selected = projected_points_list[0] if projected_points_list else None # 안전장치
 
         # ⭐ text는 있을 때만 선택
         if projected_text_point_list and len(projected_text_point_list) > 1:
@@ -574,14 +622,10 @@ class VolumeRenderingMainWindow(QMainWindow):
         # GT 마스크 확인용 UI 업데이트
         self.optimization_panel.set_image_from_binary_mask(gt_mask)
 
-        # 4. SAM Wrapper 준비 (기존 SAMService의 wrapper 재사용 혹은 신규 생성)
-        # 스레드 안전을 위해 SAMService 내부의 _sam 객체를 사용하거나, 
-        # Worker 내부에서 로드하도록 할 수 있습니다. 
-        # 여기서는 편의상 sam_model._worker._sam 을 사용한다고 가정합니다.
-        # (실제로는 SAMService에 get_wrapper() 메서드를 만드는게 좋습니다)
+        # 4. SAM Wrapper 준비
         sam_wrapper = self.sam_model._worker._sam
 
-        # 5. Optimizer 인스턴스 생성
+        # 5. Optimizer 인스턴스 생성 (구버전 호환용, worker 내부에서는 안쓸 수도 있음)
         current_nodes = self.tf_panel.tf_widget.get_nodes()
         optimizer = TFOptimizer(analyzer_data, current_nodes)
 
@@ -600,7 +644,6 @@ class VolumeRenderingMainWindow(QMainWindow):
             self.tf_panel.get_clipping_ranges()
         )
 
-
         # ⭐ Initial ray directions와 intensities 전달
         if analyzer_data.get('initial_ray_directions') is not None:
             self.opt_worker.initial_ray_directions = analyzer_data['initial_ray_directions']
@@ -611,72 +654,78 @@ class VolumeRenderingMainWindow(QMainWindow):
             print(f"✅ Initial intensities set: {len(self.opt_worker.initial_intensities)} values")
 
 
-        # ⭐⭐⭐ [핵심 수정] PyTorch 옵션 적용 ⭐⭐⭐
+        # ⭐⭐⭐ [핵심 수정] PyTorch 옵션 적용 (조건문 제거하고 항상 실행) ⭐⭐⭐
         use_pytorch = params.get('use_pytorch', False)
-        if use_pytorch:
-            # Volume 데이터 준비
-            volume_data = self.volume_data
-            spacing = self.voxel_spacing
-            initial_nodes = self.tf_panel.tf_widget.get_nodes()
-            
-            # Camera 정보 가져오기
-            camera = self.rendering_panel.vtk_renderer.renderer.GetActiveCamera()
-            camera_info = {
-                'position': camera.GetPosition(),
-                'focal_point': camera.GetFocalPoint(),
-                'view_up': camera.GetViewUp(),
-                'view_angle': camera.GetViewAngle()
-            }
-            
-            # ⭐ Feature Analyzer 준비 (visibility check용)
-            feature_analyzer = None
-            if hasattr(self, 'volume_data') and self.volume_data is not None:
-                from src.core.feature_analyzer import FeatureAnalyzer
-                feature_analyzer = FeatureAnalyzer(
-                    self.rendering_panel.vtk_renderer.renderer,
-                    self.volume_data,
-                    self.voxel_spacing,
-                    volume_actor=self.rendering_panel.vtk_renderer.standard_volume
-                )
+        method_name = "Adam" if use_pytorch else "Nelder-Mead"
+        vol_name = getattr(self, 'current_volume_name', 'UnknownVolume')
+        vol_name = vol_name.replace(" ", "_")
 
-            use_vtk_rendering = True  # 고해상도 + 색상 일치를 위해 True 권장
-            # ⭐⭐⭐ VTK 해상도 가져오기 ⭐⭐⭐
-            render_window = self.rendering_panel.vtk_renderer.vtk_widget.GetRenderWindow()
-            vtk_width, vtk_height = render_window.GetSize()
-            vtk_resolution = (vtk_width, vtk_height)
-            # PyTorch optimizer 초기화
-            try:
-                # ⭐⭐⭐ [변경점 1] 3D points를 직접 전달!
-                self.opt_worker.set_pytorch_optimizer(
-                    volume_data=volume_data,
-                    spacing=spacing,
-                    initial_nodes=initial_nodes,
-                    camera_info=camera_info,
-                    feature_analyzer=feature_analyzer,
-                    use_vtk_rendering=use_vtk_rendering,
-                    vtk_resolution=vtk_resolution,
-                    target_range=analyzer_data.get('target_range'),  # ← 추가
-                    initial_ray_directions=analyzer_data.get('initial_ray_directions')  # ← 추가
-                )
-                self.opt_worker.use_pytorch = True
-                
-                # ⭐ PyTorch optimizer에도 initial data 전달
-                if hasattr(self.opt_worker, 'pytorch_optimizer') and self.opt_worker.pytorch_optimizer:
-                    if analyzer_data.get('initial_ray_directions') is not None:
-                        self.opt_worker.pytorch_optimizer.initial_ray_directions = analyzer_data['initial_ray_directions']
-                        print(f"   ✅ PyTorch: Initial ray directions set")
-                    
-                    if analyzer_data.get('picked_intensities') is not None:
-                        self.opt_worker.pytorch_optimizer.initial_intensities = analyzer_data['picked_intensities']
-                        print(f"   ✅ PyTorch: Initial intensities set")
-                
-                print("✅ PyTorch optimizer initialized with 3D points")
-            except Exception as e:
-                print(f"❌ PyTorch initialization failed: {e}")
-                import traceback
-                traceback.print_exc()
-                QMessageBox.warning(self, "Warning", f"PyTorch 초기화 실패. Nelder-Mead로 대체합니다.\n{e}")
-                self.opt_worker.use_pytorch = False
+        # 1) 공통 데이터 준비
+        volume_data = self.volume_data
+        spacing = self.voxel_spacing
+        initial_nodes = self.tf_panel.tf_widget.get_nodes()
+        
+        # Camera 정보 가져오기
+        camera = self.rendering_panel.vtk_renderer.renderer.GetActiveCamera()
+        camera_info = {
+            'position': camera.GetPosition(),
+            'focal_point': camera.GetFocalPoint(),
+            'view_up': camera.GetViewUp(),
+            'view_angle': camera.GetViewAngle()
+        }
+        
+        # Feature Analyzer 준비
+        feature_analyzer = None
+        if hasattr(self, 'volume_data') and self.volume_data is not None:
+            from src.core.feature_analyzer import FeatureAnalyzer
+            feature_analyzer = FeatureAnalyzer(
+                self.rendering_panel.vtk_renderer.renderer,
+                self.volume_data,
+                self.voxel_spacing,
+                volume_actor=self.rendering_panel.vtk_renderer.standard_volume
+            )
+
+        use_vtk_rendering = True 
+        render_window = self.rendering_panel.vtk_renderer.vtk_widget.GetRenderWindow()
+        vtk_width, vtk_height = render_window.GetSize()
+        vtk_resolution = (vtk_width, vtk_height)
+
+        # 2) PyTorch Optimizer 초기화 (무조건 실행!)
+        try:
+            self.opt_worker.set_pytorch_optimizer(
+                volume_data=volume_data,
+                spacing=spacing,
+                initial_nodes=initial_nodes,
+                camera_info=camera_info,
+                feature_analyzer=feature_analyzer,
+                use_vtk_rendering=use_vtk_rendering,
+                vtk_resolution=vtk_resolution,
+                target_range=analyzer_data.get('target_range'),
+                initial_ray_directions=analyzer_data.get('initial_ray_directions'),
+                color_reference=analyzer_data.get('color_reference'),
+                gt_mask=gt_mask,
+            )
+            
+            # 3) 모드 설정 (Adam vs Nelder-Mead)
+            self.opt_worker.use_pytorch = use_pytorch
+            self.opt_worker.optimization_method_name = method_name
+            self.opt_worker.volume_name = vol_name.split('.')[0]  # 확장자 제거
+
+            # PyTorch optimizer에도 initial data 전달
+            if hasattr(self.opt_worker, 'pytorch_optimizer') and self.opt_worker.pytorch_optimizer:
+                if analyzer_data.get('initial_ray_directions') is not None:
+                    self.opt_worker.pytorch_optimizer.initial_ray_directions = analyzer_data['initial_ray_directions']
+                if analyzer_data.get('picked_intensities') is not None:
+                    self.opt_worker.pytorch_optimizer.initial_intensities = analyzer_data['picked_intensities']
+            
+            print(f"✅ Optimizer initialized. Mode: {'PyTorch(Adam)' if use_pytorch else 'Nelder-Mead'}")
+
+        except Exception as e:
+            print(f"❌ Optimizer initialization failed: {e}")
+            import traceback
+            traceback.print_exc()
+            QMessageBox.warning(self, "Error", f"Optimizer 초기화 실패:\n{e}")
+            return # 초기화 실패시 중단
 
         self.opt_worker.moveToThread(self.opt_thread)
 
@@ -687,28 +736,15 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.opt_thread.finished.connect(self.opt_thread.deleteLater)
         
         self.opt_worker.grid_samples_ready.connect(self.on_grid_samples_ready)
-
-
         self.opt_worker.renderer_ref = self.rendering_panel.vtk_renderer
+        self.opt_worker.feature_analyzer = feature_analyzer # worker에도 analyzer 직접 할당 (Legacy 지원)
         
-        # ⭐ Feature Analyzer 전달 (visibility check용)
-        if hasattr(self, 'volume_data') and self.volume_data is not None:
-            from src.core.feature_analyzer import FeatureAnalyzer
-            self.opt_worker.feature_analyzer = FeatureAnalyzer(
-                self.rendering_panel.vtk_renderer.renderer,
-                self.volume_data,
-                self.voxel_spacing,
-                volume_actor=self.rendering_panel.vtk_renderer.standard_volume
-            )
-            
-        # [핵심] 동기화 렌더링 요청 처리
+        # 동기화 렌더링 요청 처리
         self.opt_worker.request_render_sync.connect(self.handle_sync_render_request)
-        
-        # 결과 처리
         self.opt_worker.result_ready.connect(self.on_optimization_finished)
 
         # 시작
-        self.statusBar().showMessage("Running Optimization...")
+        self.statusBar().showMessage(f"Running Optimization ({'Adam' if use_pytorch else 'Nelder-Mead'})...")
         self.opt_thread.start()
 
     def handle_sync_render_request(self, new_nodes):
@@ -756,6 +792,7 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.rendering_panel.set_volume_data(volume_data)
         self.tf_panel.set_volume_data(volume_data)
         self.tf_panel.reset_clipping_safe()
+        self.current_volume_name = self.file_panel.volume_name
 
     def on_tf_changed(self, tf_array):
         self.rendering_panel.update_transfer_function(tf_array)

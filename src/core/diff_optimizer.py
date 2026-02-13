@@ -4,13 +4,11 @@ Differentiable Optimizer for Transfer Function
 Integrates:
 - DifferentiableVolumeRenderer (PyTorch rendering)
 - DifferentiableTF (learnable transfer function)
-- Full vs Visible Mask comparison
+- Multiple optimization methods (Adam, Nelder-Mead)
 
 Key Design:
-- Uses PyTorch optimizer (Adam) instead of Nelder-Mead
-- Renders with PyTorch for gradient computation
-- Compares SAM masks from full points vs visible-only points
-- Returns optimized TF nodes compatible with VTK
+- Adam: Optimizes binned LUT (64 bins)
+- Nelder-Mead: Optimizes original TF node peaks (Tent structure)
 """
 
 import os
@@ -19,6 +17,7 @@ import numpy as np
 import torch
 from PIL import Image
 from datetime import datetime
+from scipy.optimize import minimize
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -33,7 +32,6 @@ except ImportError:
     try:
         from utils.common import sample_grid_representative_points
     except ImportError:
-        # Fallback: inline definition
         def sample_grid_representative_points(projection_results, grid_size=4):
             if not projection_results:
                 return []
@@ -65,21 +63,16 @@ class DiffOptimizer:
     """
     PyTorch-based Transfer Function Optimizer
     
-    Workflow:
-    1. Render with PyTorch (differentiable)
-    2. Project 3D points to 2D using PyTorch camera
-    3. Sample representative points using Grid sampling
-    4. Classify points into visible/occluded
-    5. Generate two SAM masks (full vs visible-only)
-    6. Calculate mask difference loss (XOR)
-    7. Backpropagate to TF parameters
-    8. Update TF with Adam
+    Supports multiple optimization methods:
+    - 'adam': Gradient-based, optimizes binned LUT
+    - 'nelder-mead': Derivative-free, optimizes original TF node peaks
     """
         
     def __init__(self, volume_data, spacing, initial_nodes, camera_info, 
-                 sam_wrapper, projection_points_3d, device='cuda', 
-                 feature_analyzer=None, use_vtk_rendering=True, vtk_resolution=None,
-                 target_range=None, initial_ray_directions=None, clipping_ranges=None):  
+                sam_wrapper, projection_points_3d, device='cuda', 
+                feature_analyzer=None, use_vtk_rendering=True, vtk_resolution=None,
+                target_range=None, initial_ray_directions=None, clipping_ranges=None,
+                color_reference=None, gt_mask=None):
         """
         Args:
             volume_data: numpy array (X, Y, Z)
@@ -87,12 +80,9 @@ class DiffOptimizer:
             initial_nodes: list of [intensity, R, G, B, A]
             camera_info: dict with camera parameters
             sam_wrapper: SAM model wrapper for mask prediction
-            projection_points_3d: list/array of 3D world coordinates [(x, y, z), ...]
+            projection_points_3d: list/array of 3D world coordinates
             device: 'cuda' or 'cpu'
-            feature_analyzer: (optional) VolumeFeatureAnalyzer for visibility ray-casting
-            clipping_ranges: (optional) Clipping ranges for volume rendering
         """
-
         self.device = device
         self.sam_wrapper = sam_wrapper
         self.feature_analyzer = feature_analyzer
@@ -100,15 +90,34 @@ class DiffOptimizer:
         self.camera_info = camera_info
         self.target_range = target_range
         self.clipping_ranges = clipping_ranges
-
-        self.current_sam_weight = 1.0  # 초기 가중치
+        self.initial_nodes = initial_nodes
+        self.volume_data = volume_data
+        self.spacing = spacing
         
+        # Color reference setup
+        self.color_reference = None
+        self.gt_mask = None
+        
+        if color_reference is not None and gt_mask is not None:
+            self.color_reference = {
+                'mean': torch.tensor(color_reference['mean'], dtype=torch.float32, device=device),
+                'std': torch.tensor(color_reference['std'], dtype=torch.float32, device=device),
+                'source_resolution': color_reference['source_resolution']
+            }
+            self.gt_mask = torch.tensor(gt_mask, dtype=torch.bool, device=device)
+            
+            print(f"✅ Color reference loaded:")
+            print(f"   Mean RGB: {color_reference['mean']}")
+            print(f"   Std RGB: {color_reference['std']}")
+
+        self.current_sam_weight = 1.0
+
         if initial_ray_directions is not None:
             self.initial_ray_directions = np.array(initial_ray_directions)
         else:
             self.initial_ray_directions = None
 
-        # VTK 해상도 저장
+        # VTK resolution
         if use_vtk_rendering:
             if vtk_resolution is None:
                 raise ValueError("vtk_resolution is required when use_vtk_rendering=True")
@@ -117,15 +126,17 @@ class DiffOptimizer:
         else:
             self.vtk_resolution = None
 
-        # Store 3D points as torch tensor
+        # Store 3D points
         self.points_3d = torch.tensor(projection_points_3d, dtype=torch.float32, device=device)
         
-        # Create differentiable components
-        volume_range = (volume_data.min(), volume_data.max())
+        # Volume range for TF
+        self.volume_range = (volume_data.min(), volume_data.max())
+        
+        # Create differentiable components (for Adam mode)
         self.tf = DifferentiableTF(
             initial_nodes, 
-            volume_range=volume_range,
-            num_bins=50,
+            volume_range=self.volume_range,
+            num_bins=64,
             device=device
         )
 
@@ -136,21 +147,20 @@ class DiffOptimizer:
             num_samples=128,
             device=device
         )
-
         self.renderer.set_camera(camera_info)
         
-        # VTK 렌더링 이미지 저장용
+        # Extract Tent structure for Nelder-Mead mode
+        self.tents = self._extract_tents(initial_nodes)
+        print(f"📊 Extracted {len(self.tents)} Tents from TF nodes")
+        
+        # External image for VTK rendering
         self.external_image_path = None
         self.external_image_ready = False
-
-        # PyTorch optimizer
-        self.optimizer = torch.optim.Adam(
-            self.tf.parameters(),
-            lr=0.05,
-            betas=(0.9, 0.999)
-        )
         
-        # Temp directory for rendered images
+        # Render request callback (for VTK sync)
+        self.render_request_callback = None
+
+        # Temp directory
         self.temp_dir = tempfile.mkdtemp(prefix='diffdvr_')
         
         # Statistics
@@ -159,27 +169,114 @@ class DiffOptimizer:
         self.initial_intensities = None
         self.best_nodes = initial_nodes
         self.converged = False
-        self.consecutive_converged = 0
         self.initial_opacity_lut = self.tf.opacity_lut.detach().clone()
         
-        # Mask storage for result saving
+        # Mask storage
         self.last_full_mask = None
         self.last_visible_mask = None
         self.last_visible_samples = []
         self.last_grid_samples = []
+        self.last_visibility_results = {}
+
+        # Adam optimizer (미리 생성)
+        self.optimizer = torch.optim.Adam(
+            self.tf.parameters(),
+            lr=0.05,
+            betas=(0.9, 0.999)
+        )
 
         print(f"✅ DiffOptimizer initialized:")
         print(f"   Device: {device}")
         print(f"   3D Points: {len(projection_points_3d)}")
-        print(f"   Clipping ranges: {self.clipping_ranges}")
-        print(f"   Rendering resolution: 256x256")
         print(f"   Temp dir: {self.temp_dir}")
-    
+
+    def _extract_tents(self, nodes):
+        """
+        Extract Tent structures from TF nodes
+        
+        Returns:
+            list of dicts: [{'mu': center, 'left': left_bound, 'right': right_bound, 
+                            'r': R, 'g': G, 'b': B, 'peak': opacity}, ...]
+        """
+        tents = []
+        n = len(nodes)
+        i = 0
+        
+        while i < n:
+            if nodes[i][4] > 0:  # Has opacity (peak)
+                peak_node = nodes[i]
+                left_node = nodes[i-1] if i > 0 else nodes[i]
+                right_node = nodes[i+1] if i < n-1 else nodes[i]
+                
+                tents.append({
+                    'mu': peak_node[0],
+                    'left': left_node[0],
+                    'right': right_node[0],
+                    'r': peak_node[1],
+                    'g': peak_node[2],
+                    'b': peak_node[3],
+                    'peak': peak_node[4]
+                })
+                i += 2  # Skip peak and right boundary
+            else:
+                i += 1
+        
+        return tents
+
+    def _tents_to_nodes(self, peak_opacities):
+        """
+        Convert Tent peak opacities back to TF nodes
+        
+        Args:
+            peak_opacities: list/array of opacity values for each tent
+            
+        Returns:
+            list of [intensity, R, G, B, A] nodes
+        """
+        nodes = []
+        
+        for i, tent in enumerate(self.tents):
+            opacity = float(np.clip(peak_opacities[i], 0.0, 1.0))
+            
+            # Left boundary (transparent)
+            nodes.append([tent['left'], 0.0, 0.0, 0.0, 0.0])
+            # Peak
+            nodes.append([tent['mu'], tent['r'], tent['g'], tent['b'], opacity])
+            # Right boundary (transparent)
+            nodes.append([tent['right'], 0.0, 0.0, 0.0, 0.0])
+        
+        # Sort by intensity
+        nodes.sort(key=lambda x: x[0])
+        
+        # Remove duplicates (same intensity)
+        unique_nodes = []
+        seen_intensities = set()
+        for node in nodes:
+            key = round(node[0], 6)
+            if key not in seen_intensities:
+                seen_intensities.add(key)
+                unique_nodes.append(node)
+        
+        return unique_nodes
+
+    def _create_tf_from_nodes(self, nodes):
+        """Create a new DifferentiableTF from nodes"""
+        return DifferentiableTF(
+            nodes,
+            volume_range=self.volume_range,
+            num_bins=64,
+            device=self.device
+        )
+
     def set_external_image(self, image_path):
-        """VTK에서 렌더링한 고해상도 이미지를 외부에서 주입"""
+        """Set external VTK rendered image"""
         self.external_image_path = image_path
         self.external_image_ready = True
         print(f"📷 External VTK image set: {image_path}")
+
+    def set_render_request_callback(self, callback):
+        """Set callback for requesting VTK render"""
+        self.render_request_callback = callback
 
     def _project_points_to_2d(self, points_3d):
         """Project 3D world coordinates to 2D screen coordinates"""
@@ -196,16 +293,13 @@ class DiffOptimizer:
         points_clip = points_view @ proj_matrix.T
         points_ndc = points_clip[:, :3] / points_clip[:, 3:4]
         
-        # NDC to screen space
         if self.use_vtk_rendering and self.vtk_resolution is not None:
             resolution_w, resolution_h = self.vtk_resolution
-            screen_x = (points_ndc[:, 0] + 1.0) * 0.5 * resolution_w
-            screen_y = (1.0 - points_ndc[:, 1]) * 0.5 * resolution_h
         else:
-            resolution = self.renderer.resolution
-            screen_x = (points_ndc[:, 0] + 1.0) * 0.5 * resolution
-            screen_y = (1.0 - points_ndc[:, 1]) * 0.5 * resolution
-            resolution_w = resolution_h = resolution
+            resolution_w = resolution_h = self.renderer.resolution
+            
+        screen_x = (points_ndc[:, 0] + 1.0) * 0.5 * resolution_w
+        screen_y = (1.0 - points_ndc[:, 1]) * 0.5 * resolution_h
         
         projection_results = []
         for i, (x, y) in enumerate(zip(screen_x, screen_y)):
@@ -214,72 +308,17 @@ class DiffOptimizer:
                 projection_results.append((i, (int(px), int(py))))
         
         return projection_results
-    
-    def optimize_step(self):
-        """Single optimization step"""
-        self.optimizer.zero_grad()
-        
-        # VTK 렌더링 사용 여부에 따라 분기
-        if self.use_vtk_rendering:
-            if not self.external_image_ready:
-                print("⚠️ Waiting for external VTK rendering...")
-                return {
-                    'loss': 0.0,
-                    'nodes': self.tf.to_nodes_direct(),
-                    'image_path': None,
-                    'iteration': self.iteration,
-                    'converged': False,
-                    'waiting_for_render': True
-                }
-            
-            image_path = self.external_image_path
-            self.external_image_ready = False
-            
-            # Gradient 계산을 위한 proxy tensor (PyTorch 저해상도 렌더링)
-            image_tensor = self.renderer.render(self.tf)
 
-            # DEBUG: PyTorch 렌더링 이미지도 저장
-            pytorch_save_dir = "./resources/Rendered_Image_pytorch"
-            os.makedirs(pytorch_save_dir, exist_ok=True)
-            pytorch_image_np = (image_tensor.detach().cpu().numpy() * 255).astype(np.uint8)
-            pytorch_image_path = os.path.join(pytorch_save_dir, f"pytorch_render_{self.iteration:03d}.png")
-            Image.fromarray(pytorch_image_np).save(pytorch_image_path)
+    def _save_image(self, image_tensor):
+        """Save PyTorch tensor as PNG image"""
+        image_np = (image_tensor.detach().cpu().numpy() * 255).astype(np.uint8)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        image_path = os.path.join(self.temp_dir, f"render_{timestamp}.png")
+        Image.fromarray(image_np).save(image_path)
+        return image_path
 
-            # TF 변화 시각화 저장
-            self._save_tf_visualization()
-            
-        else:
-            image_tensor = self.renderer.render(self.tf)
-            image_path = self._save_image(image_tensor)
-        
-        # Calculate loss
-        loss_value, loss_tensor = self._calculate_loss(image_tensor, image_path)
-        
-        # Backpropagation
-        if loss_tensor.requires_grad:
-            loss_tensor.backward()
-            torch.nn.utils.clip_grad_norm_(self.tf.parameters(), max_norm=1.0)
-            self.optimizer.step()
-            self.tf.set_opacity_constraint(min_opacity=0.0, max_opacity=1.0)
-        
-        # Update statistics
-        self.iteration += 1
-        if loss_value < self.best_loss:
-            self.best_loss = loss_value
-            self.best_nodes = self.tf.to_nodes_direct()
-        
-        current_nodes = self.tf.to_nodes_direct()
-        
-        return {
-            'loss': loss_value,
-            'nodes': current_nodes,
-            'image_path': image_path,
-            'iteration': self.iteration,
-            'converged': self.converged
-        }
-    
     def _save_tf_visualization(self):
-        """TF 변화 시각화 저장"""
+        """Save TF visualization"""
         tf_save_dir = "./resources/TF_graphs"
         os.makedirs(tf_save_dir, exist_ok=True)
         
@@ -295,7 +334,7 @@ class DiffOptimizer:
             color = color_np[i]
             ax.bar(i, opacity_np[i], width=1, color=color, alpha=0.8)
         
-        ax.set_xlabel(f'Bin Index (Volume range: [{self.tf.volume_min:.0f}, {self.tf.volume_max:.0f}])')
+        ax.set_xlabel(f'Bin Index')
         ax.set_ylabel('Opacity (0-1)')
         ax.set_title(f'Transfer Function - Iteration {self.iteration}')
         ax.set_ylim(0, 1)
@@ -307,22 +346,312 @@ class DiffOptimizer:
         tf_graph_path = os.path.join(tf_save_dir, f"tf_iter_{self.iteration:03d}.png")
         plt.savefig(tf_graph_path, dpi=100)
         plt.close()
-    
-    def _save_image(self, image_tensor):
-        """Save PyTorch tensor as PNG image"""
-        image_np = (image_tensor.detach().cpu().numpy() * 255).astype(np.uint8)
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        image_path = os.path.join(self.temp_dir, f"render_{timestamp}.png")
-        Image.fromarray(image_np).save(image_path)
-        return image_path
-    
-    def _calculate_loss(self, image_tensor, image_path):
-        """Differentiable loss calculation"""
+
+    def _save_ray_profiles_visualization(self, grid_samples, debug_data_list, visibility_flags):
+        """
+        Grid Sample별 Ray Opacity 프로파일 시각화
+        
+        Args:
+            grid_samples: list of {'idx': int, 'pt': (x, y)} 
+            debug_data_list: list of debug_data dicts from check_visibility
+            visibility_flags: list of bool (is_visible)
+        """
+        ray_profile_dir = "./resources/ray_profiles"
+        os.makedirs(ray_profile_dir, exist_ok=True)
+        
+        num_samples = len(grid_samples)
+        if num_samples == 0:
+            return
+        
+        # Grid layout 계산 (4x4 또는 적절한 크기)
+        cols = min(4, num_samples)
+        rows = (num_samples + cols - 1) // cols
+        
+        fig, axes = plt.subplots(rows, cols, figsize=(5 * cols, 4 * rows))
+        if num_samples == 1:
+            axes = np.array([[axes]])
+        elif rows == 1:
+            axes = axes.reshape(1, -1)
+        elif cols == 1:
+            axes = axes.reshape(-1, 1)
+        
+        for i, (sample, debug_data, is_visible) in enumerate(zip(grid_samples, debug_data_list, visibility_flags)):
+            row, col = i // cols, i % cols
+            ax = axes[row, col]
+            
+            idx = sample['idx']
+            pt = sample['pt']
+            
+            # Early exit case
+            if 'early_exit_reason' in debug_data:
+                ax.text(0.5, 0.5, f"Early Exit:\n{debug_data['early_exit_reason']}", 
+                        ha='center', va='center', transform=ax.transAxes, fontsize=12)
+                ax.set_title(f"Sample #{i} (idx={idx})\n2D: {pt}", fontsize=10)
+                continue
+            
+            t_values = debug_data['t_values']
+            intensities = debug_data['intensities']
+            raw_opacities = debug_data['raw_opacities']
+            effective_opacities = debug_data['effective_opacities']
+            cumulative_opacity = debug_data['cumulative_opacity']
+            is_target_tissue = debug_data['is_target_tissue']
+            is_clipped = debug_data['is_clipped']
+            opacity_threshold = debug_data['opacity_threshold']
+            
+            if len(t_values) == 0:
+                ax.text(0.5, 0.5, "No samples", ha='center', va='center', transform=ax.transAxes)
+                ax.set_title(f"Sample #{i} (idx={idx})", fontsize=10)
+                continue
+            
+            # Plot lines
+            ax.plot(t_values, intensities, 'gray', linewidth=1, alpha=0.7, label='Intensity')
+            ax.plot(t_values, raw_opacities, 'b-', linewidth=1.5, alpha=0.7, label='Raw Opacity')
+            ax.plot(t_values, effective_opacities, 'orange', linewidth=2, label='Effective Opacity')
+            ax.plot(t_values, cumulative_opacity, 'r-', linewidth=2, label='Cumulative Opacity')
+            
+            # Threshold line
+            ax.axhline(y=opacity_threshold, color='red', linestyle='--', alpha=0.5, label=f'Threshold ({opacity_threshold})')
+            
+            # Shade target tissue skip regions
+            if np.any(is_target_tissue):
+                for j in range(len(t_values)):
+                    if is_target_tissue[j]:
+                        ax.axvspan(t_values[max(0,j-1)], t_values[min(len(t_values)-1, j+1)], 
+                                alpha=0.2, color='green')
+            
+            # Shade clipped regions
+            if np.any(is_clipped):
+                for j in range(len(t_values)):
+                    if is_clipped[j]:
+                        ax.axvspan(t_values[max(0,j-1)], t_values[min(len(t_values)-1, j+1)], 
+                                  alpha=0.2, color='purple')
+            
+            # Final accumulated opacity text
+            final_acc = cumulative_opacity[-1] if len(cumulative_opacity) > 0 else 0
+            visibility_str = "VISIBLE" if is_visible else "OCCLUDED"
+            color = 'green' if is_visible else 'red'
+            
+            ax.set_xlabel('Distance along ray')
+            ax.set_ylabel('Value (0-1)')
+            ax.set_ylim(-0.05, 1.1)
+            ax.set_title(f"Sample #{i} (idx={idx}) | {visibility_str}\n"
+                        f"Acc Opacity: {final_acc:.3f} | 2D: ({int(pt[0])}, {int(pt[1])})", 
+                        fontsize=9, color=color)
+            ax.grid(True, alpha=0.3)
+            
+            if i == 0:  # Only show legend on first subplot
+                ax.legend(loc='upper left', fontsize=7)
+        
+        # Hide unused subplots
+        for i in range(num_samples, rows * cols):
+            row, col = i // cols, i % cols
+            axes[row, col].axis('off')
+        
+        plt.tight_layout()
+        save_path = os.path.join(ray_profile_dir, f"ray_profiles_iter_{self.iteration:03d}.png")
+        plt.savefig(save_path, dpi=120)
+        plt.close()
+        
+        print(f"   📊 Ray profiles saved: {save_path}")
+
+    def _compute_color_loss(self, image_tensor):
+        """Compute color loss for visible mask region in LAB space"""
+        import torch.nn.functional as F
+        import kornia
+        
+        if self.color_reference is None or self.last_visible_mask is None:
+            return torch.tensor(0.0, device=self.device, requires_grad=True)
+        
+        render_h, render_w = image_tensor.shape[:2]
+        
+        visible_mask_tensor = torch.tensor(self.last_visible_mask, dtype=torch.float32, device=self.device)
+        visible_mask_resized = F.interpolate(
+            visible_mask_tensor.unsqueeze(0).unsqueeze(0),
+            size=(render_h, render_w),
+            mode='nearest'
+        ).squeeze().bool()
+        
+        # RGB → LAB 변환 (H,W,3) → (1,3,H,W) → LAB
+        rgb_image = image_tensor.permute(2, 0, 1).unsqueeze(0)  # (1,3,H,W)
+        lab_image = kornia.color.rgb_to_lab(rgb_image)  # (1,3,H,W)
+        lab_image = lab_image.squeeze(0).permute(1, 2, 0)  # (H,W,3)
+        
+        masked_pixels = lab_image[visible_mask_resized]
+        
+        if masked_pixels.shape[0] == 0:
+            return torch.tensor(0.0, device=self.device, requires_grad=True)
+        
+        current_mean = masked_pixels.mean(dim=0)
+        current_std = masked_pixels.std(dim=0)
+        
+        # 각 채널을 reference std로 정규화 (상대적 오차)
+        ref_mean = self.color_reference['mean']
+        ref_std = self.color_reference['std']
+        
+        mean_loss = (
+            0.3 * (((current_mean[0] - ref_mean[0]) / (ref_std[0] + 1e-6)) ** 2) +  # L
+            1.0 * (((current_mean[1] - ref_mean[1]) / (ref_std[1] + 1e-6)) ** 2) +  # a
+            1.0 * (((current_mean[2] - ref_mean[2]) / (ref_std[2] + 1e-6)) ** 2)    # b
+        )
+        
+        std_loss = (
+            0.3 * (((current_std[0] - ref_std[0]) / (ref_std[0] + 1e-6)) ** 2) +
+            1.0 * (((current_std[1] - ref_std[1]) / (ref_std[1] + 1e-6)) ** 2) +
+            1.0 * (((current_std[2] - ref_std[2]) / (ref_std[2] + 1e-6)) ** 2)
+        )
+        
+        return mean_loss + 0.5 * std_loss
+
+    def _save_ray_profiles_visualization(self, grid_samples, debug_data_list, visibility_flags):
+        """
+        Grid Sample별 Ray Opacity 프로파일 시각화
+        
+        Args:
+            grid_samples: list of {'idx': int, 'pt': (x, y)} 
+            debug_data_list: list of debug_data dicts from check_visibility
+            visibility_flags: list of bool (is_visible)
+        """
+        ray_profile_dir = os.path.join(self.temp_dir, "ray_profiles")
+        os.makedirs(ray_profile_dir, exist_ok=True)
+        
+        num_samples = len(grid_samples)
+        if num_samples == 0:
+            return
+        
+        # Grid layout 계산 (4x4 또는 적절한 크기)
+        cols = min(4, num_samples)
+        rows = (num_samples + cols - 1) // cols
+        
+        fig, axes = plt.subplots(rows, cols, figsize=(5 * cols, 4 * rows))
+        if num_samples == 1:
+            axes = np.array([[axes]])
+        elif rows == 1:
+            axes = axes.reshape(1, -1)
+        elif cols == 1:
+            axes = axes.reshape(-1, 1)
+        
+        for i, (sample, debug_data, is_visible) in enumerate(zip(grid_samples, debug_data_list, visibility_flags)):
+            row, col = i // cols, i % cols
+            ax = axes[row, col]
+            
+            idx = sample['idx']
+            pt = sample['pt']
+            
+            # Early exit case
+            if 'early_exit_reason' in debug_data:
+                ax.text(0.5, 0.5, f"Early Exit:\n{debug_data['early_exit_reason']}", 
+                       ha='center', va='center', transform=ax.transAxes, fontsize=12)
+                ax.set_title(f"Sample #{i} (idx={idx})\n2D: {pt}", fontsize=10)
+                continue
+            
+            t_values = debug_data['t_values']
+            intensities = debug_data['intensities']
+            raw_opacities = debug_data['raw_opacities']
+            effective_opacities = debug_data['effective_opacities']
+            cumulative_opacity = debug_data['cumulative_opacity']
+            is_target_tissue = debug_data['is_target_tissue']
+            is_clipped = debug_data['is_clipped']
+            opacity_threshold = debug_data['opacity_threshold']
+            
+            if len(t_values) == 0:
+                ax.text(0.5, 0.5, "No samples", ha='center', va='center', transform=ax.transAxes)
+                ax.set_title(f"Sample #{i} (idx={idx})", fontsize=10)
+                continue
+            
+            # Plot lines
+            ax.plot(t_values, intensities, 'gray', linewidth=1, alpha=0.7, label='Intensity')
+            ax.plot(t_values, raw_opacities, 'b-', linewidth=1.5, alpha=0.7, label='Raw Opacity')
+            ax.plot(t_values, effective_opacities, 'orange', linewidth=2, label='Effective Opacity')
+            ax.plot(t_values, cumulative_opacity, 'r-', linewidth=2, label='Cumulative Opacity')
+            
+            # Threshold line
+            ax.axhline(y=opacity_threshold, color='red', linestyle='--', alpha=0.5, label=f'Threshold ({opacity_threshold})')
+            
+            # Shade target tissue skip regions
+            if np.any(is_target_tissue):
+                for j in range(len(t_values)):
+                    if is_target_tissue[j]:
+                        ax.axvspan(t_values[max(0,j-1)], t_values[min(len(t_values)-1, j+1)], 
+                                  alpha=0.2, color='green')
+            
+            # Shade clipped regions
+            if np.any(is_clipped):
+                for j in range(len(t_values)):
+                    if is_clipped[j]:
+                        ax.axvspan(t_values[max(0,j-1)], t_values[min(len(t_values)-1, j+1)], 
+                                  alpha=0.2, color='purple')
+            
+            # Final accumulated opacity text
+            final_acc = cumulative_opacity[-1] if len(cumulative_opacity) > 0 else 0
+            visibility_str = "VISIBLE" if is_visible else "OCCLUDED"
+            color = 'green' if is_visible else 'red'
+            
+            ax.set_xlabel('Distance along ray')
+            ax.set_ylabel('Value (0-1)')
+            ax.set_ylim(-0.05, 1.1)
+            ax.set_title(f"Sample #{i} (idx={idx}) | {visibility_str}\n"
+                        f"Acc Opacity: {final_acc:.3f} | 2D: ({int(pt[0])}, {int(pt[1])})", 
+                        fontsize=9, color=color)
+            ax.grid(True, alpha=0.3)
+            
+            if i == 0:  # Only show legend on first subplot
+                ax.legend(loc='upper left', fontsize=7)
+        
+        # Hide unused subplots
+        for i in range(num_samples, rows * cols):
+            row, col = i // cols, i % cols
+            axes[row, col].axis('off')
+        
+        plt.tight_layout()
+        save_path = os.path.join(ray_profile_dir, f"ray_profiles_iter_{self.iteration:03d}.png")
+        plt.savefig(save_path, dpi=120)
+        plt.close()
+        
+        print(f"   📊 Ray profiles saved: {save_path}")
+        """Compute color loss for visible mask region"""
+        import torch.nn.functional as F
+        
+        if self.color_reference is None or self.last_visible_mask is None:
+            return torch.tensor(0.0, device=self.device, requires_grad=True)
+        
+        render_h, render_w = image_tensor.shape[:2]
+        
+        visible_mask_tensor = torch.tensor(self.last_visible_mask, dtype=torch.float32, device=self.device)
+        visible_mask_resized = F.interpolate(
+            visible_mask_tensor.unsqueeze(0).unsqueeze(0),
+            size=(render_h, render_w),
+            mode='nearest'
+        ).squeeze().bool()
+        
+        masked_pixels = image_tensor[visible_mask_resized]
+        
+        if masked_pixels.shape[0] == 0:
+            return torch.tensor(0.0, device=self.device, requires_grad=True)
+        
+        current_mean = masked_pixels.mean(dim=0)
+        current_std = masked_pixels.std(dim=0)
+        
+        mean_loss = ((current_mean - self.color_reference['mean']) ** 2).sum()
+        std_loss = ((current_std - self.color_reference['std']) ** 2).sum()
+        
+        return mean_loss + 0.5 * std_loss
+
+    def _calculate_loss(self, image_tensor, image_path, tf_module=None):
+        """
+        Differentiable loss calculation
+        
+        Args:
+            image_tensor: rendered image tensor
+            image_path: path to saved image for SAM
+            tf_module: TF module to use (default: self.tf)
+        """
+        if tf_module is None:
+            tf_module = self.tf
+            
         # 1. Project 3D points to 2D
         projection_results = self._project_points_to_2d(self.points_3d)
         
         if not projection_results:
-            print("   ⚠️ No points projected to screen!")
             loss_tensor = torch.tensor(10.0, device=self.device, requires_grad=True)
             return 10.0, loss_tensor
         
@@ -330,43 +659,46 @@ class DiffOptimizer:
         grid_samples = sample_grid_representative_points(projection_results, grid_size=4)
         
         if not grid_samples:
-            print("   ⚠️ No grid samples!")
             loss_tensor = torch.tensor(10.0, device=self.device, requires_grad=True)
             return 10.0, loss_tensor
         
         print(f"   🔍 Grid sampled {len(grid_samples)} representative points")
         
-        # 3. Differentiable Visibility Check
+        # 3. Visibility Check
         visibility_opacities = []
         visibility_flags = []
+        debug_data_list = []  # 디버그 데이터 수집
         
         for sample in grid_samples:
             idx = sample['idx']
             point_3d = self.points_3d[idx]
             
             initial_ray_dir = None
-            point_intensity = None
-
             if self.initial_ray_directions is not None and idx < len(self.initial_ray_directions):
                 initial_ray_dir = self.initial_ray_directions[idx]
                 if isinstance(initial_ray_dir, np.ndarray):
                     initial_ray_dir = torch.tensor(initial_ray_dir, dtype=torch.float32, device=self.device)
 
-            if self.initial_intensities is not None and idx < len(self.initial_intensities):
-                point_intensity = self.initial_intensities[idx]
-
-            acc_opacity, is_visible = self.renderer.check_visibility(
-                point_3d, self.tf, opacity_threshold=0.99,
+            result = self.renderer.check_visibility(
+                point_3d, tf_module, opacity_threshold=0.95,
                 initial_ray_direction=initial_ray_dir,
-                point_intensity=point_intensity,
+                point_intensity=None,
                 target_range=self.target_range,
-                clipping_ranges=self.clipping_ranges
+                clipping_ranges=self.clipping_ranges,
+                return_debug=True  # 디버그 데이터 요청
             )
+            
+            # return_debug=True일 때 (acc_opacity, is_visible, debug_data) 반환
+            acc_opacity, is_visible, debug_data = result
             
             visibility_opacities.append(acc_opacity)
             visibility_flags.append(is_visible)
+            debug_data_list.append(debug_data)
         
-        # Store visibility results
+        # Ray Profile 시각화 저장
+        self.last_debug_data_list = debug_data_list
+        
+        # Store results
         self.last_visibility_results = {}
         for sample, opacity, is_vis in zip(grid_samples, visibility_opacities, visibility_flags):
             idx = sample['idx']
@@ -379,35 +711,24 @@ class DiffOptimizer:
         
         print(f"   👁️ Visibility: {visible_count}/{total_count} ({vis_ratio:.1%})")
         
-        # 4. Collect occluded opacities
-        occluded_opacities = []
-        for opacity, is_vis in zip(visibility_opacities, visibility_flags):
-            if not is_vis:
-                occluded_opacities.append(opacity)
+        # 4. Occlusion Loss
+        occluded_opacities = [op for op, vis in zip(visibility_opacities, visibility_flags) if not vis]
         
-        # 5. Occlusion Loss 계산
         if len(occluded_opacities) == 0:
             occlusion_loss = torch.tensor(0.0, device=self.device, requires_grad=True)
         else:
-            occluded_opacities_tensor = torch.stack(occluded_opacities)
-            # 단순 평균 대신, 가려진 정도가 심할수록 강한 Gradient를 주도록 수정 가능
-            occlusion_loss = occluded_opacities_tensor.mean()
-        
+            occlusion_loss = torch.stack(occluded_opacities).mean()
 
-        # 6. SAM mask 검증
+        # 5. SAM mask verification
         mask_diff_ratio = 0.0
         try:
             full_pts_2d = [s['pt'] for s in grid_samples]
-            full_input_points = [list(pt) for pt in full_pts_2d]
-            full_input_labels = [1] * len(full_input_points)
-            full_mask = self.sam_wrapper.predict(image_path, full_input_points, full_input_labels)
+            full_mask = self.sam_wrapper.predict(image_path, [list(pt) for pt in full_pts_2d], [1] * len(full_pts_2d))
             
             visible_pts_2d = [s['pt'] for s, flag in zip(grid_samples, visibility_flags) if flag]
             
             if len(visible_pts_2d) > 0 and full_mask is not None:
-                visible_input_points = [list(pt) for pt in visible_pts_2d]
-                visible_input_labels = [1] * len(visible_input_points)
-                visible_mask = self.sam_wrapper.predict(image_path, visible_input_points, visible_input_labels)
+                visible_mask = self.sam_wrapper.predict(image_path, [list(pt) for pt in visible_pts_2d], [1] * len(visible_pts_2d))
                 
                 self.last_full_mask = full_mask
                 self.last_visible_mask = visible_mask
@@ -420,146 +741,235 @@ class DiffOptimizer:
                     
                     if mask_diff_ratio < 0.001 and vis_ratio > 0.8:
                         self.converged = True
-                        print(f"   ✅ Converged! MaskDiff={mask_diff_ratio:.4f}")
-                    
                         
         except Exception as e:
-            print(f"   ⚠️ SAM prediction failed (non-critical): {e}")
+            print(f"   ⚠️ SAM prediction failed: {e}")
         
+        # 6. Color loss
+        color_loss = self._compute_color_loss(image_tensor)
 
-        # [NEW] Color Loss 계산 로직
-        color_loss = torch.tensor(0.0, device=self.device)
-        
-        # SAM 마스크(visible_mask)가 존재하고, 유효한 픽셀이 있을 때만 수행
-        if self.last_visible_mask is not None and len(self.last_visible_samples) > 0:
-            
-            # 1. 마스크를 PyTorch 렌더링 해상도(256x256)로 변환 (Resize)
-            # image_tensor shape: (H, W, 3) -> (1, 3, H, W) for interpolation
-            render_res = self.renderer.resolution
-            
-            # SAM 마스크는 numpy boolean이므로 tensor로 변환
-            mask_tensor = torch.tensor(self.last_visible_mask, dtype=torch.float32, device=self.device)
-            mask_tensor = mask_tensor.unsqueeze(0).unsqueeze(0) # (1, 1, H_orig, W_orig)
-            
-            # 렌더링 해상도로 다운샘플링 (Nearest로 해야 마스크 성질 유지)
-            mask_resized = torch.nn.functional.interpolate(
-                mask_tensor, size=(render_res, render_res), mode='nearest'
-            ).squeeze() # (H, W)
-            
-            # 2. 마스크 영역 내의 렌더링된 픽셀 추출
-            # image_tensor는 (H, W, 3)
-            mask_bool = mask_resized > 0.5
-            masked_pixels = image_tensor[mask_bool] # (N_pixels, 3)
-            
-            if masked_pixels.shape[0] > 0:
-                # --- [옵션 1] Color Variance Loss (내부가 균일한 색상이 되도록) ---
-                # 물체는 보통 단색에 가까운 텍스처를 가진다고 가정
-                pixel_mean = masked_pixels.mean(dim=0)
-                color_variance = ((masked_pixels - pixel_mean) ** 2).mean()
-                
-                # --- [옵션 2] Target Color Loss (초기 설정한 주요 색상과 비슷해지도록) ---
-                # 예: 초기 TF 노드 중 Opacity가 가장 높은 노드의 색상을 타겟으로 설정
-                # target_color = self._get_dominant_color_from_tf() 
-                # color_diff = ((masked_pixels - target_color) ** 2).mean()
-                
-                # 여기서는 Variance Loss를 추천합니다 (Target을 몰라도 됨)
-                color_loss = color_variance * 10.0 # 가중치는 실험적으로 조정 필요
-
-
-        # ⭐⭐⭐ [핵심 수정] 가중치 업데이트 안정화 (EMA) ⭐⭐⭐
-        # mask_diff_ratio가 0.01만 되어도 가중치가 1.5배가 되는데, 이 변화를 부드럽게 만듭니다.
+        # 7. Compute final loss
         target_sam_feedback = 1.0 + mask_diff_ratio * 50.0
-        alpha = 0.2  # 업데이트 속도 (0.1 ~ 0.3 추천. 낮을수록 안정적)
-        self.current_sam_weight = (1 - alpha) * self.current_sam_weight + alpha * target_sam_feedback
+        self.current_sam_weight = 0.8 * self.current_sam_weight + 0.2 * target_sam_feedback
 
-        # 7. Final Loss
-        combined_opacity = torch.maximum(self.initial_opacity_lut, self.tf.opacity_lut)
-
-        # 2. Soft 가중치 계산
-        # x=0.2 근처에서 가중치가 급격히 변하되, 곡선은 부드럽게 유지
-        # k값이 클수록 절벽에 가까워지고, 작을수록 완만해집니다.
-        k = 20.0 
-        center = 0.25
-        low_weight = 0.2
-        high_weight = 5.0
-
-        # Sigmoid를 이용한 가중치 보간
-        # combined_opacity가 center보다 작으면 high_weight에 가까워지고, 크면 low_weight에 가까워짐
-        soft_weights = low_weight + (high_weight - low_weight) * torch.sigmoid(-k * (combined_opacity - center))
-
-        # 3. 최종 Loss 계산
-        regularization_loss = ((self.tf.opacity_lut - self.initial_opacity_lut).pow(2) * soft_weights).mean()
-
-        opacity_diff = self.tf.opacity_lut[1:] - self.tf.opacity_lut[:-1]
-        smoothness_loss = (opacity_diff ** 2).mean()
-
-        sam_feedback_weight = 1.0 + mask_diff_ratio * 50.0
-
-        base_occlusion_weight = 100.0
-        regularization_weight = 120.0
-        smoothness_weight = 100.0
-
-        adaptive_occlusion_weight = base_occlusion_weight * self.current_sam_weight
+        current_lut = tf_module.opacity_lut
+        initial_lut = self.initial_opacity_lut
         
-        final_occlusion_loss = occlusion_loss * adaptive_occlusion_weight
-        final_regularization_loss = regularization_loss * regularization_weight
-        final_smoothness_loss = smoothness_loss * smoothness_weight
+        combined_opacity = torch.maximum(initial_lut, current_lut)
+        k, center = 20.0, 0.25
+        soft_weights = 0.2 + 4.8 * torch.sigmoid(-k * (combined_opacity - center))
 
-        loss_tensor = (final_occlusion_loss + 
-                        final_regularization_loss + 
-                        final_smoothness_loss +
-                        color_loss)
+        regularization_loss = ((current_lut - initial_lut).pow(2) * soft_weights).mean()
+        smoothness_loss = ((current_lut[1:] - current_lut[:-1]) ** 2).mean()
+
+        adaptive_occlusion_weight = 100.0 * self.current_sam_weight
+        
+        loss_tensor = (
+            occlusion_loss * adaptive_occlusion_weight +
+            regularization_loss * 10.0 +   # 120.0 -> 10.0 (원래 모양 유지 힘 빼기)
+            smoothness_loss * 10.0 +       # 100.0 -> 10.0 (모양 변화 허용)
+            color_loss * 5.0
+        )
+        
         loss_value = loss_tensor.item()
         
         print(f"   Loss: {loss_value:.4f}")
-        print(f"      - Occlusion: {occlusion_loss.item():.4f} (weight: {adaptive_occlusion_weight:.2f})")
-        print(f"      - Regularization: {regularization_loss.item():.4f}")
-        print(f"      - Smoothness: {smoothness_loss.item():.4f}")
-        print(f"      - SAM feedback: mask_diff={mask_diff_ratio:.3f} → weight_multiplier={self.current_sam_weight:.2f}")
-        print(f"      - final occlusion loss: {final_occlusion_loss.item():.4f}")
-        print(f"      - final regularization loss: {final_regularization_loss.item():.4f}")
-        print(f"      - final smoothness loss: {final_smoothness_loss.item():.4f}")
-        print(f"      - color loss: {color_loss.item():.4f}")
-
-
-        if self.converged:
-            print(f"   🎯 Converged state - returning minimal loss")
-            loss_tensor = loss_tensor * 0.001
-            loss_value = loss_tensor.item()
+        print(f"         (occ={occlusion_loss * adaptive_occlusion_weight:.4f}")
+        print(f"          reg={regularization_loss.item() * 10.0:.4f})")
+        print(f"         (smooth={smoothness_loss.item() * 10.0:.4f}")
+        print(f"          color={color_loss.item() * 5.0:.4f})")
 
         return loss_value, loss_tensor
 
-    def optimize(self, num_iterations=50, callback=None):
-        """Run full optimization"""
-        print(f"\n🚀 Starting optimization ({num_iterations} iterations)...")
+    # ============== Adam Optimization ==============
+    
+    def optimize_step(self):
+        """Single optimization step for Adam"""
+        self.optimizer.zero_grad()
+        
+        if self.use_vtk_rendering:
+            if not self.external_image_ready:
+                return {
+                    'loss': 0.0,
+                    'nodes': self.tf.to_nodes_direct(),
+                    'image_path': None,
+                    'iteration': self.iteration,
+                    'converged': False,
+                    'waiting_for_render': True
+                }
+            
+            image_path = self.external_image_path
+            self.external_image_ready = False
+            image_tensor = self.renderer.render(self.tf)
+            self._save_tf_visualization()
+        else:
+            image_tensor = self.renderer.render(self.tf)
+            image_path = self._save_image(image_tensor)
+        
+        loss_value, loss_tensor = self._calculate_loss(image_tensor, image_path)
+        
+        if loss_tensor.requires_grad:
+            loss_tensor.backward()
+            torch.nn.utils.clip_grad_norm_(self.tf.parameters(), max_norm=1.0)
+            self.optimizer.step()
+            self.tf.set_opacity_constraint(min_opacity=0.0, max_opacity=1.0)
+        
+        self.iteration += 1
+        if loss_value < self.best_loss:
+            self.best_loss = loss_value
+            self.best_nodes = self.tf.to_nodes_direct()
+        
+        return {
+            'loss': loss_value,
+            'nodes': self.tf.to_nodes_direct(),
+            'image_path': image_path,
+            'iteration': self.iteration,
+            'converged': self.converged
+        }
+
+    def _optimize_adam(self, num_iterations, callback=None):
+        """Adam optimization on binned LUT"""
         
         consecutive_converged = 0
         
         for i in range(num_iterations):
             result = self.optimize_step()
-            print(f"Iteration {i + 1}/{num_iterations}: Loss={result['loss']:.4f}")
             
-            if callback is not None:
+            if result.get('waiting_for_render'):
+                continue
+                
+            print(f"[Adam] Iteration {i + 1}/{num_iterations}: Loss={result['loss']:.4f}")
+            
+            if callback:
                 callback(result)
             
             if self.converged:
                 consecutive_converged += 1
                 if consecutive_converged >= 3:
-                    print(f"\n✅ Early stopping: converged for {consecutive_converged} consecutive iterations")
+                    print(f"✅ Early stopping at iteration {i + 1}")
                     break
             else:
                 consecutive_converged = 0
         
-        print(f"\n✅ Optimization complete!")
-        print(f"   Best loss: {self.best_loss:.4f}")
-        print(f"   Final nodes: {len(self.best_nodes)} control points")
-        
         return self.best_nodes
-    
+
+    # ============== Nelder-Mead Optimization ==============
+
+    def _nelder_mead_loss(self, peak_opacities, callback=None):
+        """
+        Loss function for Nelder-Mead (Simplified & Robust Version)
+        VTK 렌더링 설정과 상관없이, 최적화 계산은 PyTorch 렌더러를 사용하여
+        안정적으로 수행합니다.
+        """
+        self.iteration += 1
+        
+        # 1. Optimizer가 제안한 Opacity 값 (0~1 클리핑)
+        clipped_opacities = np.clip(peak_opacities, 0.0, 1.0) 
+        nodes = self._tents_to_nodes(clipped_opacities)
+        
+        # 2. 임시 TF 생성
+        temp_tf = self._create_tf_from_nodes(nodes)
+        
+        # 3. [핵심] 무조건 PyTorch로 렌더링하고 이미지 저장
+        # (VTK 설정을 무시하고 내부 연산용 이미지를 만듭니다)
+        with torch.no_grad():
+            image_tensor = self.renderer.render(temp_tf)
+        
+        # SAM 사용을 위해 이미지 파일 저장
+        image_path = self._save_image(image_tensor)
+        
+        # 4. Loss 계산 (여기서 직접 계산하므로 값이 보장됨)
+        loss_value, _ = self._calculate_loss(image_tensor, image_path, tf_module=temp_tf)
+        
+        # 5. Best 기록 갱신
+        if loss_value < self.best_loss:
+            self.best_loss = loss_value
+            self.best_nodes = nodes
+            print(f"✨ New Best! Loss={loss_value:.4f}")
+        
+        # 6. GUI 업데이트용 콜백 (단순 시각화용, 계산 결과는 안 기다림)
+        if callback:
+            callback({
+                'nodes': nodes,
+                'iteration': self.iteration,
+                'image_path': image_path,
+                'loss': loss_value,
+                # ⭐ [추가됨] 계산된 마스크를 Worker에게 전달
+                'full_mask': getattr(self, 'last_full_mask', None),
+                'visible_mask': getattr(self, 'last_visible_mask', None)
+            })
+            
+        print(f"[Nelder-Mead] Iter {self.iteration}: Loss={loss_value:.4f}, Peaks={clipped_opacities}")
+        
+        return loss_value
+
+    def _optimize_nelder_mead(self, num_iterations, callback=None):
+        """Nelder-Mead optimization on original TF node peaks"""
+        
+        if len(self.tents) == 0:
+            print("⚠️ No tents found in TF nodes!")
+            return self.initial_nodes
+        
+        # Initial peak values
+        x0 = np.array([tent['peak'] for tent in self.tents])
+        
+        print(f"🔧 Nelder-Mead optimizing {len(x0)} peak(s): {x0}")
+        
+        # Bounds (0 to 1)
+        bounds = [(0.0, 1.0) for _ in x0]
+        
+        # Run optimization
+        result = minimize(
+            self._nelder_mead_loss,
+            x0,
+            args=(callback,),
+            method='Nelder-Mead',
+            options={
+                'maxiter': num_iterations,
+                'xatol': 1e-3,
+                'fatol': 1e-3,
+                'disp': True
+            }
+        )
+        
+        # Final nodes
+        final_nodes = self._tents_to_nodes(result.x)
+        
+        print(f"\n✅ Nelder-Mead complete!")
+        print(f"   Initial peaks: {x0}")
+        print(f"   Final peaks: {result.x}")
+        print(f"   Final loss: {result.fun:.4f}")
+        
+        return final_nodes
+
+    # ============== Main Entry Point ==============
+
+    def optimize(self, num_iterations=50, method='adam', callback=None):
+        """
+        Run optimization
+        
+        Args:
+            num_iterations: max iterations
+            method: 'adam' or 'nelder-mead'
+            callback: optional callback function
+        """
+        print(f"\n🚀 Starting {method.upper()} optimization ({num_iterations} iterations)...")
+        
+        self.iteration = 0
+        self.best_loss = float('inf')
+        self.converged = False
+        
+        if method == 'adam':
+            return self._optimize_adam(num_iterations, callback)
+        elif method == 'nelder-mead':
+            return self._optimize_nelder_mead(num_iterations, callback)
+        else:
+            raise ValueError(f"Unknown method: {method}. Use 'adam' or 'nelder-mead'")
+
     def get_current_nodes(self):
         """Get current TF nodes"""
         return self.tf.to_nodes_direct()
     
     def get_best_nodes(self):
-        """Get best TF nodes seen so far"""
+        """Get best TF nodes"""
         return self.best_nodes

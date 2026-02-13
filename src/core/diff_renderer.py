@@ -438,116 +438,156 @@ class DifferentiableVolumeRenderer:
         return image_np
 
     def check_visibility(self, point_3d, tf_module, opacity_threshold=0.95, 
-                        initial_ray_direction=None, point_intensity=None,
-                        target_range=None, clipping_ranges=None):
-        """
-        PyTorch 기반 differentiable visibility check (Target Range Masking 적용)
-        
-        Args:
-            point_3d: (3,) torch.Tensor - world coordinates of target point
-            tf_module: DifferentiableTF - learnable transfer function
-            opacity_threshold: float - visibility threshold (default: 0.95)
-            initial_ray_direction: (Not Used in this logic, but kept for interface compatibility)
-            point_intensity: (Not Used)
-            target_range: tuple (min, max) - Normalized [0, 1] range to skip (Self-occlusion ignore)
-            clipping_ranges: (optional) Clipping ranges for volume rendering
-        Returns:
-            accumulated_opacity: torch.Tensor (scalar)
-            is_visible: bool
-        """
-        if self.camera_position is None:
-            raise ValueError("Camera not set! Call set_camera() first.")
-        
-        # ⭐ [NEW] 포인트 자체가 clipping 범위 밖이면 즉시 occluded 처리
-        if clipping_ranges is not None:
-            if self._is_point_clipped(point_3d, clipping_ranges):
-                return torch.tensor(1.0, device=self.device, requires_grad=True), False
-        
-
-        # 1. Ray setup (Point -> Camera)
-        ray_origin = point_3d 
-        ray_target = self.camera_position
-        ray_dir = ray_target - ray_origin
-        ray_length = torch.norm(ray_dir)
-        
-        if ray_length < 1e-6:
-            return torch.tensor(0.0, device=self.device, requires_grad=True), True
-        
-        ray_dir = ray_dir / ray_length
-        
-        # 2. Ray sampling setup
-        step_size = min(self.spacing).item() * 0.5
-        num_steps = max(1, int((ray_length.item() - step_size) / step_size))
-        
-        if num_steps <= 1:
-            return torch.tensor(0.0, device=self.device, requires_grad=True), True
-        
-        # 3. Sampling points generation
-        t_values = torch.linspace(step_size, ray_length.item(), num_steps, device=self.device)
-        sample_positions = ray_origin.unsqueeze(0) + ray_dir.unsqueeze(0) * t_values.unsqueeze(1)
-
-        # 4. Normalize coordinates for grid_sample
-        normalized_coords = sample_positions / self.volume_bounds
-        grid_coords = normalized_coords * 2.0 - 1.0
-        grid_coords = grid_coords.view(1, num_steps, 1, 1, 3)
-        grid_coords = torch.stack([
-            grid_coords[..., 2],
-            grid_coords[..., 1],
-            grid_coords[..., 0]
-        ], dim=-1)
-        
-        # 5. Volume interpolation (Get Intensities)
-        sampled = F.grid_sample(
-            self.volume,
-            grid_coords,
-            mode='bilinear',
-            padding_mode='zeros',
-            align_corners=True
-        )
-        
-        intensities = sampled.view(num_steps)  # Normalized intensity [0, 1]
-        
-        # 6. Apply Transfer Function (Get Opacities)
-        opacities = tf_module.get_opacity_only(intensities)
-        
-        # ⭐⭐⭐ [핵심 수정] Target Range Skip Logic ⭐⭐⭐
-        # 타겟 물체 자체(ROI Range)에 해당하는 복셀은 투명하게 처리하여
-        # "자기 자신 때문에 안 보이는 문제(Self-occlusion)"를 해결하고
-        # "진짜 장애물(Other Tissues)"만 감지하도록 함.
-        effective_opacities = opacities
-        
-        if target_range is not None:
-            t_min, t_max = target_range
-            t_min = t_min - 0.1
-            t_max = t_max + 0.1
+                            initial_ray_direction=None, point_intensity=None,
+                            target_range=None, clipping_ranges=None, return_debug=False):
+            """
+            PyTorch 기반 differentiable visibility check (Target Range Masking 적용)
             
-            # ROI 범위 내에 있는 Intensity인지 마스킹
-            # (intensities는 이미 0~1 정규화된 상태, target_range도 정규화된 상태여야 함)
-            is_target_tissue = (intensities >= t_min) & (intensities <= t_max)
+            Args:
+                point_3d: (3,) torch.Tensor - world coordinates of target point
+                tf_module: DifferentiableTF - learnable transfer function
+                opacity_threshold: float - visibility threshold (default: 0.95)
+                initial_ray_direction: (Not Used in this logic, but kept for interface compatibility)
+                point_intensity: (Not Used)
+                target_range: tuple (min, max) - Normalized [0, 1] range to skip (Self-occlusion ignore)
+                clipping_ranges: (optional) Clipping ranges for volume rendering
+                return_debug: bool - if True, return debug data for visualization
+            Returns:
+                accumulated_opacity: torch.Tensor (scalar)
+                is_visible: bool
+                debug_data: dict (only if return_debug=True)
+            """
+            if self.camera_position is None:
+                raise ValueError("Camera not set! Call set_camera() first.")
             
-            # 타겟 조직이면 Opacity를 0으로 만듦 (Gradient는 끊기지 않게 torch.where 사용)
-            effective_opacities = torch.where(
-                is_target_tissue, 
-                torch.tensor(0.0, device=self.device), 
-                opacities
+            # 디버그용 빈 데이터 (early return 시 사용)
+            empty_debug = {
+                't_values': np.array([]),
+                'intensities': np.array([]),
+                'raw_opacities': np.array([]),
+                'effective_opacities': np.array([]),
+                'cumulative_opacity': np.array([]),
+                'is_target_tissue': np.array([]),
+                'is_clipped': np.array([]),
+                'target_range': target_range,
+                'opacity_threshold': opacity_threshold,
+            }
+            
+            # 포인트 자체가 clipping 범위 밖이면 즉시 occluded 처리
+            # if clipping_ranges is not None:
+            #     if self._is_point_clipped(point_3d, clipping_ranges):
+            #         if return_debug:
+            #             empty_debug['early_exit_reason'] = 'point_clipped'
+            #             return torch.tensor(1.0, device=self.device, requires_grad=True), False, empty_debug
+            #         return torch.tensor(1.0, device=self.device, requires_grad=True), False
+
+
+            # 1. Ray setup (Camera -> point)
+            ray_origin = self.camera_position
+            ray_target = point_3d 
+            ray_dir = ray_target - ray_origin
+            ray_length = torch.norm(ray_dir)
+            
+            if ray_length < 1e-6:
+                if return_debug:
+                    empty_debug['early_exit_reason'] = 'zero_ray_length'
+                    return torch.tensor(0.0, device=self.device, requires_grad=True), True, empty_debug
+                return torch.tensor(0.0, device=self.device, requires_grad=True), True
+            
+            ray_dir = ray_dir / ray_length
+            
+            # 2. Ray sampling setup
+            step_size = min(self.spacing).item() * 0.5
+            num_steps = max(1, int((ray_length.item() - step_size) / step_size))
+            
+            if num_steps <= 1:
+                if return_debug:
+                    empty_debug['early_exit_reason'] = 'insufficient_steps'
+                    return torch.tensor(0.0, device=self.device, requires_grad=True), True, empty_debug
+                return torch.tensor(0.0, device=self.device, requires_grad=True), True
+            
+            # 3. Sampling points generation
+            t_values = torch.linspace(step_size, ray_length.item() - step_size, num_steps, device=self.device)
+            sample_positions = ray_origin.unsqueeze(0) + ray_dir.unsqueeze(0) * t_values.unsqueeze(1)
+
+            # 4. Normalize coordinates for grid_sample
+            normalized_coords = sample_positions / self.volume_bounds
+            grid_coords = normalized_coords * 2.0 - 1.0
+            grid_coords = grid_coords.view(1, num_steps, 1, 1, 3)
+            grid_coords = torch.stack([
+                grid_coords[..., 2],
+                grid_coords[..., 1],
+                grid_coords[..., 0]
+            ], dim=-1)
+            
+            # 5. Volume interpolation (Get Intensities)
+            sampled = F.grid_sample(
+                self.volume,
+                grid_coords,
+                mode='bilinear',
+                padding_mode='zeros',
+                align_corners=True
             )
+            
+            intensities = sampled.view(num_steps)  # Normalized intensity [0, 1]
+            
+            # 6. Apply Transfer Function (Get Opacities)
+            opacities = tf_module.get_opacity_only(intensities)
+            colors = tf_module.get_color_only(intensities)  # (num_steps, 3) RGB
 
-        if clipping_ranges is not None:
-            clipping_mask = self._get_clipping_mask(sample_positions, clipping_ranges)
-            effective_opacities = torch.where(
-                clipping_mask,  # True = clipped (범위 밖)
-                torch.tensor(0.0, device=self.device),
-                effective_opacities
-            )    
+            
+            # 디버그용: raw opacities 저장
+            raw_opacities = opacities.clone()
+            
+            # Target Range Skip Logic
+            effective_opacities = opacities.clone()
+            is_target_tissue = torch.zeros(num_steps, dtype=torch.bool, device=self.device)
+            
+            if target_range is not None:
+                t_min, t_max = target_range
+                is_target_tissue = (intensities >= t_min) & (intensities <= t_max)
+                effective_opacities = torch.where(
+                    is_target_tissue, 
+                    torch.tensor(0.0, device=self.device), 
+                    opacities
+                )
 
-        # 7. Front-to-back compositing
-        one_minus_alpha = torch.clamp(1.0 - effective_opacities, min=1e-6, max=1.0)
-        transmittance = torch.cumprod(one_minus_alpha, dim=0)
-        accumulated_opacity = 1.0 - transmittance[-1]
-        
-        is_visible = accumulated_opacity.item() < opacity_threshold
-        
-        return accumulated_opacity, is_visible
+            # Clipping mask
+            is_clipped = torch.zeros(num_steps, dtype=torch.bool, device=self.device)
+            if clipping_ranges is not None:
+                is_clipped = self._get_clipping_mask(sample_positions, clipping_ranges)
+                effective_opacities = torch.where(
+                    is_clipped,
+                    torch.tensor(0.0, device=self.device),
+                    effective_opacities
+                )    
+
+            # 7. Front-to-back compositing
+            one_minus_alpha = torch.clamp(1.0 - effective_opacities, min=1e-6, max=1.0)
+            transmittance = torch.cumprod(one_minus_alpha, dim=0)
+            cumulative_opacity = 1.0 - transmittance  # 각 스텝에서의 누적 opacity
+            accumulated_opacity = cumulative_opacity[-1]
+            
+            is_visible = accumulated_opacity.item() < opacity_threshold
+            
+            if return_debug:
+                debug_data = {
+                    't_values': t_values.detach().cpu().numpy(),
+                    'intensities': intensities.detach().cpu().numpy(),
+                    'raw_opacities': raw_opacities.detach().cpu().numpy(),
+                    'effective_opacities': effective_opacities.detach().cpu().numpy(),
+                    'cumulative_opacity': cumulative_opacity.detach().cpu().numpy(),
+                    'is_target_tissue': is_target_tissue.detach().cpu().numpy(),
+                    'is_clipped': is_clipped.detach().cpu().numpy(),
+                    'colors': colors.detach().cpu().numpy(),  # NEW: (num_steps, 3) RGB
+                    'target_range': target_range,
+                    'opacity_threshold': opacity_threshold,
+                    'ray_length': ray_length.item(),
+                    'num_steps': num_steps,
+                }
+                return accumulated_opacity, is_visible, debug_data
+            
+            return accumulated_opacity, is_visible
 
     def check_visibility_batch(self, points_3d, tf_module, opacity_threshold=0.95):
         """

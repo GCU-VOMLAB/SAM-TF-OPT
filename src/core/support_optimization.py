@@ -48,6 +48,9 @@ class OptimizationWorker(QObject):
         self.clipping_ranges = clipping_ranges
 
         self.save_dir = "./resources/optimization_images/"
+        self.optimization_method_name = "Unknown"
+        self.volume_name = "Volume"
+
         os.makedirs(self.save_dir, exist_ok=True)
         
         # 결과 폴더 변수들
@@ -56,6 +59,7 @@ class OptimizationWorker(QObject):
         self.sam_masks_dir = None
         self.tf_graphs_dir = None
         self.points_overlay_dir = None
+        self.ray_profiles_dir = None
         self.iteration_counter = 0
 
         # 동기화 도구
@@ -71,7 +75,8 @@ class OptimizationWorker(QObject):
     def set_pytorch_optimizer(self, volume_data, spacing, initial_nodes, camera_info, 
                             feature_analyzer=None, use_vtk_rendering=True, 
                             vtk_resolution=None, target_range=None,
-                            initial_ray_directions=None):
+                            initial_ray_directions=None, color_reference=None, gt_mask=None):  # ⭐ NEW!
+
         """PyTorch Optimizer 설정"""
         from src.core.diff_optimizer import DiffOptimizer
         import torch
@@ -91,21 +96,26 @@ class OptimizationWorker(QObject):
             vtk_resolution=vtk_resolution,
             target_range=target_range,
             initial_ray_directions=initial_ray_directions,
-            clipping_ranges=self.clipping_ranges
+            clipping_ranges=self.clipping_ranges,
+            color_reference=color_reference,  # ⭐ NEW!
+            gt_mask=gt_mask,  # ⭐ NEW!
         )
 
     def setup_result_folders(self):
         """Optimization 시작 시 결과 저장 폴더 구조 생성"""
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.result_base_dir = f"./resources/results/{timestamp}"
+        folder_name = f"{timestamp}_{self.optimization_method_name}_{self.volume_name}"
+        self.result_base_dir = f"./resources/results/{folder_name}"
         
         self.rendering_dir = os.path.join(self.result_base_dir, "rendering")
         self.sam_masks_dir = os.path.join(self.result_base_dir, "sam_masks")
         self.tf_graphs_dir = os.path.join(self.result_base_dir, "tf_graphs")
         self.points_overlay_dir = os.path.join(self.result_base_dir, "points_overlay")
+        self.ray_profiles_dir = os.path.join(self.result_base_dir, "ray_profiles")  # NEW
         
         for folder in [self.rendering_dir, self.sam_masks_dir, 
-                        self.tf_graphs_dir, self.points_overlay_dir]:
+                        self.tf_graphs_dir, self.points_overlay_dir,
+                        self.ray_profiles_dir]:  # ray_profiles 추가
             os.makedirs(folder, exist_ok=True)
         
         print(f"📁 Result folders created: {self.result_base_dir}")
@@ -151,8 +161,8 @@ class OptimizationWorker(QObject):
             traceback.print_exc()
 
     def save_iteration_results(self, image_path, full_mask, visible_mask, 
-                                new_nodes, visible_samples, all_samples,
-                                visibility_results=None):
+                                    new_nodes, visible_samples, all_samples,
+                                    visibility_results=None):
         """각 iteration 결과 저장"""
         if self.result_base_dir is None:
             return
@@ -182,8 +192,146 @@ class OptimizationWorker(QObject):
             # 4. Points Overlay 저장
             self._save_points_overlay(image_path, visible_samples, all_samples, iter_num, visibility_results)
             
+            # 5. Ray Profile 저장 (NEW)
+            self._save_ray_profiles(all_samples, visibility_results, iter_num)
+            
         except Exception as e:
             print(f"⚠️ Failed to save iteration {iter_num} results: {e}")
+
+    def _save_ray_profiles(self, all_samples, visibility_results, iter_num):
+        """Ray Profile 시각화 저장"""
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+        
+        # pytorch_optimizer에서 디버그 데이터 가져오기
+        if not hasattr(self, 'pytorch_optimizer') or self.pytorch_optimizer is None:
+            return
+        
+        debug_data_list = getattr(self.pytorch_optimizer, 'last_debug_data_list', None)
+        if debug_data_list is None or len(debug_data_list) == 0:
+            return
+        
+        grid_samples = getattr(self.pytorch_optimizer, 'last_grid_samples', [])
+        if not grid_samples:
+            return
+        
+        # visibility_flags 재구성
+        visibility_flags = []
+        for sample in grid_samples:
+            idx = sample['idx']
+            if visibility_results and idx in visibility_results:
+                is_vis, _ = visibility_results[idx]
+                visibility_flags.append(is_vis)
+            else:
+                visibility_flags.append(True)  # 기본값
+        
+        num_samples = len(grid_samples)
+        if num_samples == 0:
+            return
+        
+        # Grid layout 계산
+        cols = min(4, num_samples)
+        rows = (num_samples + cols - 1) // cols
+        
+        fig, axes = plt.subplots(rows, cols, figsize=(5 * cols, 4 * rows))
+        if num_samples == 1:
+            axes = np.array([[axes]])
+        elif rows == 1:
+            axes = axes.reshape(1, -1)
+        elif cols == 1:
+            axes = axes.reshape(-1, 1)
+        
+        for i, (sample, debug_data, is_visible) in enumerate(zip(grid_samples, debug_data_list, visibility_flags)):
+            row, col = i // cols, i % cols
+            ax = axes[row, col]
+            
+            idx = sample['idx']
+            pt = sample['pt']
+            
+            # Early exit case
+            if 'early_exit_reason' in debug_data:
+                ax.text(0.5, 0.5, f"Early Exit:\n{debug_data['early_exit_reason']}", 
+                       ha='center', va='center', transform=ax.transAxes, fontsize=12)
+                ax.set_title(f"Sample #{i} (idx={idx})\n2D: {pt}", fontsize=10)
+                continue
+            
+            t_values = debug_data.get('t_values', np.array([]))
+            intensities = debug_data.get('intensities', np.array([]))
+            raw_opacities = debug_data.get('raw_opacities', np.array([]))
+            effective_opacities = debug_data.get('effective_opacities', np.array([]))
+            cumulative_opacity = debug_data.get('cumulative_opacity', np.array([]))
+            is_target_tissue = debug_data.get('is_target_tissue', np.array([]))
+            is_clipped = debug_data.get('is_clipped', np.array([]))
+            opacity_threshold = debug_data.get('opacity_threshold', 0.99)
+            
+            if len(t_values) == 0:
+                ax.text(0.5, 0.5, "No samples", ha='center', va='center', transform=ax.transAxes)
+                ax.set_title(f"Sample #{i} (idx={idx})", fontsize=10)
+                continue
+            
+            # Plot lines
+            ax.plot(t_values, intensities, 'gray', linewidth=1, alpha=0.7, label='Intensity')
+            ax.plot(t_values, raw_opacities, 'b-', linewidth=1.5, alpha=0.7, label='Raw Opacity')
+            ax.plot(t_values, effective_opacities, 'orange', linewidth=2, label='Effective Opacity')
+            ax.plot(t_values, cumulative_opacity, 'r-', linewidth=2, label='Cumulative Opacity')
+            
+            # Threshold line
+            ax.axhline(y=opacity_threshold, color='red', linestyle='--', alpha=0.5, 
+                      label=f'Threshold ({opacity_threshold})')
+            
+            # Shade target tissue skip regions (녹색)
+            if len(is_target_tissue) > 0 and np.any(is_target_tissue):
+                for j in range(len(t_values)):
+                    if is_target_tissue[j]:
+                        ax.axvspan(t_values[max(0, j-1)], t_values[min(len(t_values)-1, j+1)], 
+                                  alpha=0.2, color='green')
+            
+            # Shade clipped regions (보라색)
+            if len(is_clipped) > 0 and np.any(is_clipped):
+                for j in range(len(t_values)):
+                    if is_clipped[j]:
+                        ax.axvspan(t_values[max(0, j-1)], t_values[min(len(t_values)-1, j+1)], 
+                                  alpha=0.2, color='purple')
+            
+            # Title with visibility info
+            final_acc = cumulative_opacity[-1] if len(cumulative_opacity) > 0 else 0
+            visibility_str = "VISIBLE" if is_visible else "OCCLUDED"
+            title_color = 'green' if is_visible else 'red'
+            
+            # TF Color Bar 추가 (X축 아래)
+            colors_rgb = debug_data.get('colors', None)
+            if colors_rgb is not None and len(colors_rgb) > 0:
+                # 컬러바 높이 영역 (-0.15 ~ -0.05)
+                for j in range(len(t_values) - 1):
+                    ax.axvspan(t_values[j], t_values[j+1], 
+                              ymin=0, ymax=0.06,  # 축 기준 비율 (하단 6%)
+                              facecolor=colors_rgb[j], 
+                              alpha=0.9,
+                              edgecolor='none')
+            
+            ax.set_xlabel('Distance along ray')
+            ax.set_ylabel('Value (0-1)')
+            ax.set_ylim(-0.08, 1.1)  # 컬러바 공간 확보를 위해 약간 더 아래로
+            ax.set_title(f"Sample #{i} (idx={idx}) | {visibility_str}\n"
+                        f"Acc Opacity: {final_acc:.3f} | 2D: ({int(pt[0])}, {int(pt[1])})", 
+                        fontsize=9, color=title_color)
+            ax.grid(True, alpha=0.3)
+            
+            if i == 0:
+                ax.legend(loc='upper left', fontsize=7)
+        
+        # Hide unused subplots
+        for i in range(num_samples, rows * cols):
+            row, col = i // cols, i % cols
+            axes[row, col].axis('off')
+        
+        plt.tight_layout()
+        save_path = os.path.join(self.ray_profiles_dir, f"ray_profiles_iter_{iter_num:03d}.png")
+        plt.savefig(save_path, dpi=120)
+        plt.close()
+        
+        print(f"   📊 Ray profiles saved: {save_path}")
 
     def _save_tf_graph(self, nodes, iter_num):
         """TF Graph 시각화 저장"""
@@ -270,10 +418,15 @@ class OptimizationWorker(QObject):
             if hasattr(self, 'renderer_ref') and self.renderer_ref:
                 self.save_reprojected_gt_mask(self.renderer_ref)
             
-            if self.use_pytorch and self.pytorch_optimizer:
-                final_nodes = self._run_pytorch_optimization()
+            # [수정됨] DiffOptimizer 인스턴스가 생성되어 있어야 함
+            if not self.pytorch_optimizer:
+                raise ValueError("Optimizer has not been initialized. Call set_pytorch_optimizer first.")
+
+            # Adam (PyTorch Loop) vs Nelder-Mead 분기
+            if self.use_pytorch: 
+                final_nodes = self._run_pytorch_optimization() # Adam 방식
             else:
-                final_nodes = self._run_nelder_mead_optimization()
+                final_nodes = self._run_nelder_mead_optimization() # Nelder-Mead 방식
             
             self.result_ready.emit(final_nodes)
         except Exception as e:
@@ -284,8 +437,58 @@ class OptimizationWorker(QObject):
             self.finished.emit()
 
     def _run_nelder_mead_optimization(self):
-        """기존 Nelder-Mead 최적화"""
-        return self.optimizer.optimize(loss_callback=self.calculate_step_loss)
+        """Nelder-Mead 최적화 실행 (GUI 단순 동기화)"""
+        print("🚀 Starting NELDER-MEAD optimization...")
+
+        # Nelder-Mead의 매 스텝마다 실행될 콜백 함수 정의
+        def step_callback(info):
+            # 1. 정보 추출
+            new_nodes = info['nodes']
+            iteration = info['iteration']
+            loss_value = info['loss']
+            image_path = info.get('image_path') # PyTorch가 저장한 이미지 경로
+            full_mask = info.get('full_mask')
+            visible_mask = info.get('visible_mask')
+            
+            # 2. GUI 업데이트 (Render Sync)
+            # 메인 스레드에 "이 TF로 화면 좀 그려줘"라고 요청
+            self.sync_mutex.lock()
+            self.latest_image_path = None
+            self.request_render_sync.emit(new_nodes)
+            
+            # 메인 스레드가 그릴 때까지 잠깐 대기 (화면 갱신용)
+            # 1초만 기다려보고 안 되면 그냥 넘어감 (계산은 이미 끝났으므로)
+            is_signaled = self.sync_condition.wait(self.sync_mutex, 1000)
+            self.sync_mutex.unlock()
+            
+            # 3. 결과 저장 (시각적 확인용)
+            # DiffOptimizer가 이미 이미지를 저장했으므로 그 경로를 사용
+            if image_path and os.path.exists(image_path):
+                self.save_iteration_results(
+                    image_path=image_path,
+                    full_mask=full_mask,     # 속도를 위해 매번 저장하지 않음 (필요시 추가)
+                    visible_mask=visible_mask,
+                    new_nodes=new_nodes,
+                    visible_samples=[], # 시각화 생략 (속도)
+                    all_samples=[],
+                    visibility_results={}
+                )
+            
+            # [중요] 리턴값 없음
+            # 이제 Loss 계산은 DiffOptimizer가 알아서 하므로, Worker는 값을 리턴할 필요가 없습니다.
+            return 
+
+        # ---------------------------------------------------------
+        
+        # 최적화 실행 (콜백 전달)
+        final_nodes = self.pytorch_optimizer.optimize(
+            num_iterations=100,
+            method='nelder-mead',
+            callback=step_callback  # <--- 단순화된 콜백 전달
+        )
+        
+        return final_nodes
+    
 
     def _run_pytorch_optimization(self):
         """PyTorch 최적화 실행 (VTK 렌더링 동기화 지원)"""
@@ -354,142 +557,7 @@ class OptimizationWorker(QObject):
                 self.request_render_sync.emit(result['nodes'])
         
         return self.pytorch_optimizer.get_best_nodes()
-
-    def calculate_step_loss(self, params):
-        """Nelder-Mead용 Loss 계산 (PyTorch TF 사용하도록 향후 수정 가능)"""
-        if self.converged:
-            return 0.0
-
-        new_nodes = self.optimizer._apply_all_tents_to_nodes(params)
-        avg_opacity = np.mean(params)
-
-        self.sync_mutex.lock()
-        self.latest_image_path = None
-        self.request_render_sync.emit(new_nodes)
-        is_signaled = self.sync_condition.wait(self.sync_mutex, 2000)
-        image_path = self.latest_image_path
-        renderer = getattr(self, 'renderer_ref', None)
-        self.sync_mutex.unlock()
-
-        if not is_signaled or not image_path:
-            return 10.0
-
-        try:
-            pil_image = PIL.Image.open(image_path).convert('L')
-            img_arr = np.array(pil_image) / 255.0
-            h, w = img_arr.shape
-
-            render_window = renderer.vtk_widget.GetRenderWindow()
-            projection_results = project_points_to_screen(
-                self.initial_3d_points, renderer.renderer, render_window
-            )
-            
-            if not projection_results:
-                return 10.0
-
-            grid_samples = sample_grid_representative_points(projection_results, grid_size=4)
-            
-            # Visibility Check & 분류
-            visible_samples = []
-            occluded_count = 0
-            visibility_results = {}
-            
-            if self.feature_analyzer:
-                tf_lut = tf_nodes_to_opacity_lut(new_nodes)
-                camera_pos = renderer.renderer.GetActiveCamera().GetPosition()
-                
-                for sample in grid_samples:
-                    idx = sample['idx']
-                    initial_ray_dir = None
-                    point_intensity = None
-
-                    if hasattr(self, 'initial_ray_directions') and self.initial_ray_directions is not None:
-                        if idx < len(self.initial_ray_directions):
-                            initial_ray_dir = self.initial_ray_directions[idx]
-
-                    if hasattr(self, 'initial_intensities') and self.initial_intensities is not None:
-                        if idx < len(self.initial_intensities):
-                            point_intensity = self.initial_intensities[idx]
-
-                    is_visible, acc_opacity = self.feature_analyzer.check_point_visibility(
-                        self.initial_3d_points[idx], 
-                        camera_pos, 
-                        tf_lut,
-                        opacity_threshold=0.95,
-                        initial_ray_direction=initial_ray_dir,
-                        point_intensity=point_intensity
-                    )
-
-                    visibility_results[idx] = (is_visible, acc_opacity)
-                    if is_visible:
-                        visible_samples.append(sample)
-                    else:
-                        occluded_count += 1
-            else:
-                visible_samples = grid_samples
-
-            total_samples = len(grid_samples)
-            vis_ratio = len(visible_samples) / total_samples if total_samples > 0 else 0
-
-            # 상황별 Loss 계산
-            if vis_ratio < 0.3:
-                occlusion_penalty = 5.0 + (1.0 - vis_ratio) * 5.0
-                if avg_opacity < 0.1: 
-                    occlusion_penalty += (0.1 - avg_opacity) * 10.0
-                print(f"👻 Mostly Occluded ({len(visible_samples)}/{total_samples}). Penalty: {occlusion_penalty:.4f}")
-                return occlusion_penalty
-
-            # SAM Mask 비교
-            full_pts_2d = [s['pt'] for s in grid_samples]
-            full_input_points = [list(pt) for pt in full_pts_2d]
-            full_input_labels = [1] * len(full_input_points)
-            full_mask = self.sam.predict(image_path, full_input_points, full_input_labels)
-            
-            visible_pts_2d = [s['pt'] for s in visible_samples]
-            visible_input_points = [list(pt) for pt in visible_pts_2d]
-            visible_input_labels = [1] * len(visible_input_points)
-            visible_mask = self.sam.predict(image_path, visible_input_points, visible_input_labels)
-            
-            if full_mask is None or visible_mask is None:
-                return 5.0
-
-            self.save_iteration_results(
-                image_path=image_path,
-                full_mask=full_mask,
-                visible_mask=visible_mask,
-                new_nodes=new_nodes,
-                visible_samples=visible_samples,
-                all_samples=grid_samples,
-                visibility_results=visibility_results
-            )
-
-            # Mask Difference Loss
-            mask_diff = np.logical_xor(full_mask, visible_mask).astype(float)
-            mask_diff_loss = np.mean(mask_diff)
-            
-            if mask_diff_loss < 0.001:
-                self.converged = True
-                print(f"✅ Converged! MaskDiff={mask_diff_loss:.4f} < 0.001")
-                return mask_diff_loss * 10.0
-            
-            # Visibility-weighted Opacity Penalty
-            opacity_penalty = 0.0
-            for sample in grid_samples:
-                is_visible, acc_opacity = visibility_results[sample['idx']]
-                if not is_visible:
-                    opacity_penalty += acc_opacity * 0.5
-            
-            opacity_penalty /= len(grid_samples)
-            
-            total_loss = mask_diff_loss * 10.0 + opacity_penalty
-            print(f"📉 Loss: {total_loss:.4f} (MaskDiff={mask_diff_loss:.4f}, OpacityPenalty={opacity_penalty:.4f})")
-            return total_loss
-
-        except Exception as e:
-            print(f"❌ Error: {e}")
-            import traceback
-            traceback.print_exc()
-            return 10.0
+    
 
     def set_rendered_image(self, path):
         """메인 스레드가 렌더링 완료 후 호출하는 함수"""

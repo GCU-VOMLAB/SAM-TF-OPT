@@ -93,6 +93,7 @@ class DifferentiableTF(nn.Module):
         """내부 편의용 함수 (property와 동일)"""
         return self.opacity_lut
 
+
     def _nodes_to_lut(self, nodes, num_bins):
         """Convert VTK-style nodes to num_bins-element LUT"""
         if not nodes or len(nodes) < 2:
@@ -105,7 +106,24 @@ class DifferentiableTF(nn.Module):
         opacity_lut = np.zeros(num_bins)
         color_lut = np.zeros((num_bins, 3))
         
+        # [추가] Node 위치 → bin index 매핑 (정확히 스냅)
+        node_bin_indices = []
+        for node in sorted_nodes:
+            bin_idx = int(round(node[0] * (num_bins - 1)))
+            bin_idx = np.clip(bin_idx, 0, num_bins - 1)
+            node_bin_indices.append(bin_idx)
+        
+        # [추가] Node 위치의 bin에는 정확한 값 먼저 넣기
+        for node, bin_idx in zip(sorted_nodes, node_bin_indices):
+            opacity_lut[bin_idx] = node[4]
+            color_lut[bin_idx] = node[1:4]
+        
+        # 나머지 bin은 보간으로 채우기
         for i in range(num_bins):
+            # 이미 node가 있는 bin이면 스킵
+            if i in node_bin_indices:
+                continue
+                
             normalized_intensity = i / (num_bins - 1)
             
             if normalized_intensity <= sorted_nodes[0][0]:
@@ -129,6 +147,7 @@ class DifferentiableTF(nn.Module):
                         break
         
         return opacity_lut, color_lut
+    
     
     def forward(self, intensities):
         """Apply transfer function to intensity values"""
@@ -176,61 +195,24 @@ class DifferentiableTF(nn.Module):
         opacities = current_lut[idx_low] * (1 - t) + current_lut[idx_high] * t
         return opacities
     
-    def to_nodes(self, num_nodes=5):
-        """Convert current LUT back to VTK-compatible node format"""
-        # [수정 7] Property 사용 (.detach() 호출 가능)
-        opacity_np = self.opacity_lut.detach().cpu().numpy()
-        color_np = self.color_lut.detach().cpu().numpy()
+    def get_color_only(self, intensities):
+        """Get only color values (RGB)"""
+        normalized = (intensities - self.volume_min) / (self.volume_range + 1e-8)
+        normalized = torch.clamp(normalized, 0.0, 1.0)
         
-        nodes = []
-        nodes.append([0.0, float(color_np[0, 0]), float(color_np[0, 1]), float(color_np[0, 2]), float(opacity_np[0])])
+        float_indices = normalized * (self.num_bins - 1)
+        idx_low = torch.floor(float_indices).long()
+        idx_high = torch.clamp(idx_low + 1, max=self.num_bins - 1)
+        idx_low = torch.clamp(idx_low, 0, self.num_bins - 1)
         
-        derivative = np.diff(opacity_np)
-        sign_changes = np.where(np.diff(np.sign(derivative)))[0]
+        t = float_indices - idx_low.float()
         
-        for idx in sign_changes[:max(0, num_nodes-2)]: 
-            i = idx + 1 
-            normalized_intensity = i / (self.num_bins - 1)
-            nodes.append([
-                normalized_intensity,
-                float(color_np[i, 0]),
-                float(color_np[i, 1]),
-                float(color_np[i, 2]),
-                float(opacity_np[i])
-            ])
+        colors_low = self.color_lut[idx_low]
+        colors_high = self.color_lut[idx_high]
+        colors = colors_low * (1 - t).unsqueeze(-1) + colors_high * t.unsqueeze(-1)
         
-        while len(nodes) < num_nodes - 1:
-            intensities = sorted([n[0] for n in nodes])
-            if len(intensities) < 2:
-                mid_normalized = 0.5
-                mid_idx = self.num_bins // 2
-            else:
-                gaps = np.diff(intensities)
-                if len(gaps) == 0: break 
-                max_gap_idx = np.argmax(gaps)
-                mid_normalized = (intensities[max_gap_idx] + intensities[max_gap_idx + 1]) / 2
-                mid_idx = int(mid_normalized * (self.num_bins - 1))
-            
-            nodes.append([
-                mid_normalized,
-                float(color_np[mid_idx, 0]),
-                float(color_np[mid_idx, 1]),
-                float(color_np[mid_idx, 2]),
-                float(opacity_np[mid_idx])
-            ])
-        
-        nodes.append([1.0, float(color_np[-1, 0]), float(color_np[-1, 1]), float(color_np[-1, 2]), float(opacity_np[-1])])
-        nodes.sort(key=lambda x: x[0])
-        
-        seen_intensities = set()
-        unique_nodes = []
-        for node in nodes:
-            if node[0] not in seen_intensities:
-                seen_intensities.add(node[0])
-                unique_nodes.append(node)
-        
-        return unique_nodes
-    
+        return colors  # (N, 3) RGB
+
     def to_nodes_direct(self):
         """LUT를 그대로 num_bins개 nodes로 변환"""
         # [수정 8] Property 사용
@@ -265,4 +247,3 @@ class DifferentiableTF(nn.Module):
 
     def get_num_parameters(self):
         return self.learnable_opacity.numel()
-
