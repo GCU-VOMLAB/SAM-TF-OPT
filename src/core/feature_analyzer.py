@@ -131,7 +131,8 @@ class FeatureAnalyzer:
             'picked_intensities': np.array(picked_intensities),
             'picked_depths': np.array(picked_depths),
             'picked_points': np.array(picked_world_points),
-            'initial_ray_directions': np.array(initial_ray_directions)
+            'initial_ray_directions': np.array(initial_ray_directions),
+            'success_indices': np.array(success_indices)
         }
 
     def _get_model_rays_vectorized(self, screen_coords):

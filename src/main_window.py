@@ -250,7 +250,14 @@ class VolumeRenderingMainWindow(QMainWindow):
         print(f"🔄 View Updated: {len(points_list)} points loaded/cleared.")
 
     # --- SAM 관련 핸들러들 ---
-    def on_mask(self, mask):
+    def on_mask(self, result):
+
+        # Unpack (mask, logits) tuple from SAM predict
+        if isinstance(result, tuple):
+            mask, sam_logits = result
+        else:
+            mask = result
+            sam_logits = None
 
         if mask is None:
             self.statusBar().showMessage("SAM Result: No mask generated.")
@@ -307,6 +314,15 @@ class VolumeRenderingMainWindow(QMainWindow):
 
             coords = np.column_stack((x_idx[::stride]*sx, (h - y_idx[::stride])*sy))
 
+            # Sample logit values at subsampled mask pixels (for per-point certainty)
+            logit_values_subsampled = None
+            sam_confidence = None
+            if sam_logits is not None:
+                logit_values_subsampled = sam_logits[y_idx[::stride], x_idx[::stride]]
+                # Global confidence: mean certainty inside mask
+                sam_confidence = float(np.mean(1.0 / (1.0 + np.exp(-sam_logits[y_idx, x_idx]))))
+                print(f"   SAM confidence (global): {sam_confidence:.3f}")
+
             # 3. Feature Analysis 실행
             analyzer = FeatureAnalyzer(
                 self.rendering_panel.vtk_renderer.renderer,
@@ -335,6 +351,12 @@ class VolumeRenderingMainWindow(QMainWindow):
                 # ⭐⭐⭐ Intensity 필터링 ⭐⭐⭐
                 picked_points = results['picked_points']
                 picked_intensities = results['picked_intensities']
+                success_indices = results.get('success_indices', None)
+
+                # Map logit values to successfully picked points
+                picked_logit_values = None
+                if logit_values_subsampled is not None and success_indices is not None:
+                    picked_logit_values = logit_values_subsampled[success_indices]
                 
                 target_median = np.median(picked_intensities)
                 target_std = np.std(picked_intensities)
@@ -442,6 +464,16 @@ class VolumeRenderingMainWindow(QMainWindow):
                     print(f"⚠️ Color reference computation failed: {e}")
                     color_reference = None
 
+                # ⭐ Per-point certainty weights from SAM logits
+                point_certainty_weights = None
+                if picked_logit_values is not None:
+                    filtered_logit_values = picked_logit_values[valid_mask]
+                    # sigmoid → 1.0 = certain interior, 0.5 = boundary
+                    point_certainty_weights = 1.0 / (1.0 + np.exp(-filtered_logit_values))
+                    print(f"   SAM certainty weights: min={point_certainty_weights.min():.3f}, "
+                          f"max={point_certainty_weights.max():.3f}, "
+                          f"mean={point_certainty_weights.mean():.3f}")
+
                 # ⭐ analyzer_results 구성 (모두 필터링된 데이터)
                 analyzer_results = {
                     'profiles': filtered_profiles,
@@ -450,7 +482,9 @@ class VolumeRenderingMainWindow(QMainWindow):
                     'picked_points': filtered_points,
                     'initial_ray_directions': filtered_ray_directions,
                     "current_tf_nodes": self.tf_panel.tf_widget.get_nodes(),
-                    'color_reference': color_reference,  # ⭐ NEW!
+                    'color_reference': color_reference,
+                    'point_certainty_weights': point_certainty_weights,
+                    'sam_confidence': sam_confidence,
                 }
                 
                 self.optimization_panel.set_analyzer_result(analyzer_results)
@@ -704,6 +738,8 @@ class VolumeRenderingMainWindow(QMainWindow):
                 initial_ray_directions=analyzer_data.get('initial_ray_directions'),
                 color_reference=analyzer_data.get('color_reference'),
                 gt_mask=gt_mask,
+                point_certainty_weights=analyzer_data.get('point_certainty_weights'),
+                sam_confidence=analyzer_data.get('sam_confidence'),
             )
             
             # 3) 모드 설정 (Adam vs Nelder-Mead)

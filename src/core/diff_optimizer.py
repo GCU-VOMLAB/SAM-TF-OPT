@@ -68,11 +68,12 @@ class DiffOptimizer:
     - 'nelder-mead': Derivative-free, optimizes original TF node peaks
     """
         
-    def __init__(self, volume_data, spacing, initial_nodes, camera_info, 
-                sam_wrapper, projection_points_3d, device='cuda', 
+    def __init__(self, volume_data, spacing, initial_nodes, camera_info,
+                sam_wrapper, projection_points_3d, device='cuda',
                 feature_analyzer=None, use_vtk_rendering=True, vtk_resolution=None,
                 target_range=None, initial_ray_directions=None, clipping_ranges=None,
-                color_reference=None, gt_mask=None):
+                color_reference=None, gt_mask=None,
+                point_certainty_weights=None, sam_confidence=None):
         """
         Args:
             volume_data: numpy array (X, Y, Z)
@@ -82,6 +83,8 @@ class DiffOptimizer:
             sam_wrapper: SAM model wrapper for mask prediction
             projection_points_3d: list/array of 3D world coordinates
             device: 'cuda' or 'cpu'
+            point_certainty_weights: (N,) numpy array — sigmoid(logit) per 3D point, 1.0=certain, 0.5=boundary
+            sam_confidence: float — global SAM mask confidence (mean certainty inside mask)
         """
         self.device = device
         self.sam_wrapper = sam_wrapper
@@ -110,7 +113,19 @@ class DiffOptimizer:
             print(f"   Mean RGB: {color_reference['mean']}")
             print(f"   Std RGB: {color_reference['std']}")
 
-        self.current_sam_weight = 1.0
+        self._prev_loss = None  # for convergence detection
+
+        # SAM certainty weights (precomputed, not updated during optimization)
+        self.sam_confidence = sam_confidence if sam_confidence is not None else 1.0
+        if point_certainty_weights is not None:
+            self.point_certainty_weights = torch.tensor(
+                point_certainty_weights, dtype=torch.float32, device=device
+            )
+            print(f"   SAM confidence (global): {self.sam_confidence:.3f}")
+            print(f"   Point certainty weights: {len(point_certainty_weights)} points, "
+                  f"mean={np.mean(point_certainty_weights):.3f}")
+        else:
+            self.point_certainty_weights = None
 
         if initial_ray_directions is not None:
             self.initial_ray_directions = np.array(initial_ray_directions)
@@ -638,41 +653,47 @@ class DiffOptimizer:
 
     def _calculate_loss(self, image_tensor, image_path, tf_module=None):
         """
-        Differentiable loss calculation
-        
-        Args:
-            image_tensor: rendered image tensor
-            image_path: path to saved image for SAM
-            tf_module: TF module to use (default: self.tf)
+        Redesigned loss function (v2) — No SAM in loop, fixed weights
+
+        L_total = L_transmittance * 1.0
+                + L_target       * 10.0
+                + L_reg          * 5.0
+                + L_smooth       * 1.0
+
+        Components:
+            L_transmittance: continuous acc_opacity² for ALL sample points
+            L_target:        preserve target tissue opacity at initial values
+            L_reg:           asymmetric (penalize opacity increase >> decrease)
+            L_smooth:        penalize sharp discontinuities in TF
         """
         if tf_module is None:
             tf_module = self.tf
-            
+
         # 1. Project 3D points to 2D
         projection_results = self._project_points_to_2d(self.points_3d)
-        
+
         if not projection_results:
             loss_tensor = torch.tensor(10.0, device=self.device, requires_grad=True)
             return 10.0, loss_tensor
-        
-        # 2. Grid Sampling
+
+        # 2. Grid Sampling (4x4 = up to 16 representative points)
         grid_samples = sample_grid_representative_points(projection_results, grid_size=4)
-        
+
         if not grid_samples:
             loss_tensor = torch.tensor(10.0, device=self.device, requires_grad=True)
             return 10.0, loss_tensor
-        
-        print(f"   🔍 Grid sampled {len(grid_samples)} representative points")
-        
-        # 3. Visibility Check
+
+        print(f"   Grid sampled {len(grid_samples)} representative points")
+
+        # 3. Visibility check for ALL sample points (continuous, no binary cutoff for loss)
         visibility_opacities = []
         visibility_flags = []
-        debug_data_list = []  # 디버그 데이터 수집
-        
+        debug_data_list = []
+
         for sample in grid_samples:
             idx = sample['idx']
             point_3d = self.points_3d[idx]
-            
+
             initial_ray_dir = None
             if self.initial_ray_directions is not None and idx < len(self.initial_ray_directions):
                 initial_ray_dir = self.initial_ray_directions[idx]
@@ -685,20 +706,21 @@ class DiffOptimizer:
                 point_intensity=None,
                 target_range=self.target_range,
                 clipping_ranges=self.clipping_ranges,
-                return_debug=True  # 디버그 데이터 요청
+                return_debug=True
             )
-            
-            # return_debug=True일 때 (acc_opacity, is_visible, debug_data) 반환
+
             acc_opacity, is_visible, debug_data = result
-            
+
             visibility_opacities.append(acc_opacity)
             visibility_flags.append(is_visible)
             debug_data_list.append(debug_data)
-        
-        # Ray Profile 시각화 저장
+
+        # Store debug data for ray profile visualization
         self.last_debug_data_list = debug_data_list
-        
-        # Store results
+        self.last_grid_samples = grid_samples
+        self.last_visible_samples = [s for s, flag in zip(grid_samples, visibility_flags) if flag]
+
+        # Store visibility results (for points overlay visualization)
         self.last_visibility_results = {}
         for sample, opacity, is_vis in zip(grid_samples, visibility_opacities, visibility_flags):
             idx = sample['idx']
@@ -708,76 +730,120 @@ class DiffOptimizer:
         visible_count = sum(visibility_flags)
         total_count = len(visibility_flags)
         vis_ratio = visible_count / total_count if total_count > 0 else 0
-        
-        print(f"   👁️ Visibility: {visible_count}/{total_count} ({vis_ratio:.1%})")
-        
-        # 4. Occlusion Loss
-        occluded_opacities = [op for op, vis in zip(visibility_opacities, visibility_flags) if not vis]
-        
-        if len(occluded_opacities) == 0:
-            occlusion_loss = torch.tensor(0.0, device=self.device, requires_grad=True)
-        else:
-            occlusion_loss = torch.stack(occluded_opacities).mean()
 
-        # 5. SAM mask verification
-        mask_diff_ratio = 0.0
-        try:
-            full_pts_2d = [s['pt'] for s in grid_samples]
-            full_mask = self.sam_wrapper.predict(image_path, [list(pt) for pt in full_pts_2d], [1] * len(full_pts_2d))
-            
-            visible_pts_2d = [s['pt'] for s, flag in zip(grid_samples, visibility_flags) if flag]
-            
-            if len(visible_pts_2d) > 0 and full_mask is not None:
-                visible_mask = self.sam_wrapper.predict(image_path, [list(pt) for pt in visible_pts_2d], [1] * len(visible_pts_2d))
-                
-                self.last_full_mask = full_mask
-                self.last_visible_mask = visible_mask
-                self.last_visible_samples = [s for s, flag in zip(grid_samples, visibility_flags) if flag]
-                self.last_grid_samples = grid_samples
+        print(f"   Visibility: {visible_count}/{total_count} ({vis_ratio:.1%})")
 
-                if visible_mask is not None:
-                    mask_diff = np.logical_xor(full_mask, visible_mask).astype(float)
-                    mask_diff_ratio = np.mean(mask_diff)
-                    
-                    if mask_diff_ratio < 0.001 and vis_ratio > 0.8:
-                        self.converged = True
-                        
-        except Exception as e:
-            print(f"   ⚠️ SAM prediction failed: {e}")
-        
-        # 6. Color loss
-        color_loss = self._compute_color_loss(image_tensor)
+        # =============================================
+        # (1) L_transmittance: continuous loss for ALL points
+        #     acc_opacity² → gradient always pushes toward transparency
+        #     Weighted by per-point SAM certainty:
+        #       Interior points (certainty ~1.0) → full weight
+        #       Boundary points (certainty ~0.5) → half weight
+        # =============================================
+        all_opacities = torch.stack(visibility_opacities)
 
-        # 7. Compute final loss
-        target_sam_feedback = 1.0 + mask_diff_ratio * 50.0
-        self.current_sam_weight = 0.8 * self.current_sam_weight + 0.2 * target_sam_feedback
+        # Per-point certainty weighting (local)
+        point_weights = torch.ones(len(grid_samples), device=self.device)
+        if self.point_certainty_weights is not None:
+            for i, sample in enumerate(grid_samples):
+                idx = sample['idx']
+                if idx < len(self.point_certainty_weights):
+                    point_weights[i] = self.point_certainty_weights[idx]
 
+        weighted_opacities = (all_opacities ** 2) * point_weights
+        transmittance_loss = weighted_opacities.sum() / point_weights.sum()
+
+        # =============================================
+        # (2) L_target: preserve target tissue opacity
+        #     Without this, optimizer would make EVERYTHING transparent
+        # =============================================
         current_lut = tf_module.opacity_lut
         initial_lut = self.initial_opacity_lut
-        
-        combined_opacity = torch.maximum(initial_lut, current_lut)
-        k, center = 20.0, 0.25
-        soft_weights = 0.2 + 4.8 * torch.sigmoid(-k * (combined_opacity - center))
+        num_bins = tf_module.num_bins
 
-        regularization_loss = ((current_lut - initial_lut).pow(2) * soft_weights).mean()
+        target_loss = torch.tensor(0.0, device=self.device)
+        if self.target_range is not None:
+            t_min, t_max = self.target_range
+            bin_min = max(0, int(t_min * (num_bins - 1)))
+            bin_max = min(num_bins - 1, int(t_max * (num_bins - 1)))
+
+            if bin_max > bin_min:
+                target_bins_current = current_lut[bin_min:bin_max + 1]
+                target_bins_initial = initial_lut[bin_min:bin_max + 1]
+                # Keep target tissue opacity at initial values
+                target_loss = ((target_bins_current - target_bins_initial) ** 2).mean()
+
+        # =============================================
+        # (3) L_reg: asymmetric regularization
+        #     Opacity INCREASE (new occlusion) → strong penalty (1.0x)
+        #     Opacity DECREASE (remove occlusion) → weak penalty (0.1x)
+        #     Target range bins excluded from regularization
+        # =============================================
+        delta = current_lut - initial_lut
+
+        # Mask out target bins from regularization (handled by L_target)
+        reg_mask = torch.ones(num_bins, device=self.device)
+        if self.target_range is not None:
+            t_min, t_max = self.target_range
+            bin_min = max(0, int(t_min * (num_bins - 1)))
+            bin_max = min(num_bins - 1, int(t_max * (num_bins - 1)))
+            reg_mask[bin_min:bin_max + 1] = 0.0
+
+        increase_penalty = torch.clamp(delta, min=0.0) ** 2   # opacity went up
+        decrease_penalty = torch.clamp(-delta, min=0.0) ** 2   # opacity went down
+
+        reg_per_bin = (increase_penalty * 1.0 + decrease_penalty * 0.1) * reg_mask
+        regularization_loss = reg_per_bin.mean()
+
+        # =============================================
+        # (4) L_smooth: penalize sharp TF discontinuities
+        # =============================================
         smoothness_loss = ((current_lut[1:] - current_lut[:-1]) ** 2).mean()
 
-        adaptive_occlusion_weight = 100.0 * self.current_sam_weight
-        
+        # =============================================
+        # Convergence check
+        #   - All points visible → immediate stop
+        #   - vis_ratio > 0.8 + loss plateau → stop
+        # =============================================
+        if vis_ratio >= 1.0:
+            self.converged = True
+            print(f"   ** All points visible — converged **")
+        elif vis_ratio > 0.8 and self._prev_loss is not None:
+            loss_change = abs(transmittance_loss.item() - self._prev_loss)
+            if loss_change < 1e-4:
+                self.converged = True
+        self._prev_loss = transmittance_loss.item()
+
+        # =============================================
+        # Combine with fixed weights
+        #   reg/smooth raised to better preserve surrounding structures
+        #   Global SAM confidence scales transmittance weight:
+        #     High confidence (0.95+) → trust the ROI, full optimization
+        #     Low confidence (0.6)    → SAM may be wrong, be conservative
+        # =============================================
+        w_trans = 1.0 * self.sam_confidence  # scaled by global SAM confidence
+        w_target = 10.0
+        w_reg = 15.0
+        w_smooth = 5.0
+
         loss_tensor = (
-            occlusion_loss * adaptive_occlusion_weight +
-            regularization_loss * 10.0 +   # 120.0 -> 10.0 (원래 모양 유지 힘 빼기)
-            smoothness_loss * 10.0 +       # 100.0 -> 10.0 (모양 변화 허용)
-            color_loss * 5.0
+            transmittance_loss * w_trans +
+            target_loss * w_target +
+            regularization_loss * w_reg +
+            smoothness_loss * w_smooth
         )
-        
+
         loss_value = loss_tensor.item()
-        
-        print(f"   Loss: {loss_value:.4f}")
-        print(f"         (occ={occlusion_loss * adaptive_occlusion_weight:.4f}")
-        print(f"          reg={regularization_loss.item() * 10.0:.4f})")
-        print(f"         (smooth={smoothness_loss.item() * 10.0:.4f}")
-        print(f"          color={color_loss.item() * 5.0:.4f})")
+
+        print(f"   Loss: {loss_value:.4f} (SAM conf={self.sam_confidence:.3f})")
+        print(f"     transmittance = {transmittance_loss.item() * w_trans:.4f} (w={w_trans:.3f})")
+        print(f"     target        = {target_loss.item() * w_target:.4f}")
+        print(f"     reg(asym)     = {regularization_loss.item() * w_reg:.4f}")
+        print(f"     smooth        = {smoothness_loss.item() * w_smooth:.4f}")
+
+        # SAM masks no longer computed in loop
+        self.last_full_mask = None
+        self.last_visible_mask = None
 
         return loss_value, loss_tensor
 
@@ -875,7 +941,7 @@ class DiffOptimizer:
         with torch.no_grad():
             image_tensor = self.renderer.render(temp_tf)
         
-        # SAM 사용을 위해 이미지 파일 저장
+        # 이미지 파일 저장 (디버그 시각화용)
         image_path = self._save_image(image_tensor)
         
         # 4. Loss 계산 (여기서 직접 계산하므로 값이 보장됨)
@@ -894,9 +960,8 @@ class DiffOptimizer:
                 'iteration': self.iteration,
                 'image_path': image_path,
                 'loss': loss_value,
-                # ⭐ [추가됨] 계산된 마스크를 Worker에게 전달
-                'full_mask': getattr(self, 'last_full_mask', None),
-                'visible_mask': getattr(self, 'last_visible_mask', None)
+                'full_mask': None,
+                'visible_mask': None
             })
             
         print(f"[Nelder-Mead] Iter {self.iteration}: Loss={loss_value:.4f}, Peaks={clipped_opacities}")
@@ -958,6 +1023,7 @@ class DiffOptimizer:
         self.iteration = 0
         self.best_loss = float('inf')
         self.converged = False
+        self._prev_loss = None
         
         if method == 'adam':
             return self._optimize_adam(num_iterations, callback)

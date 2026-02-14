@@ -130,74 +130,80 @@ class SAMWrapper:
             image_path (str): 이미지 경로
             points (list): [(x, y), ...] 형태의 2D 좌표 리스트
             labels (list): [1, 0, ...] 형태의 라벨 리스트
+        Returns:
+            mask: (H, W) boolean numpy array
+            logits_2d: (H, W) float numpy array — raw logits resized to original resolution
         """
         if not self.is_loaded:
             self.load_model()
 
         best_mask = None
+        logits_2d = None
         inputs = None
         outputs = None
-        
+
         try:
             with Image.open(image_path) as f:
                 raw_image = f.convert("RGB")
 
-            # [핵심 수정] 
-            # SAM3 Processor는 엄격한 4레벨 중첩 리스트를 요구합니다: 
-            # [Batch, Frame(Object), Point, Coordinate]
-            # 입력받은 points가 튜플이나 numpy 배열일 수 있으므로 순수 list로 변환합니다.
             if not isinstance(points, list):
-                #points -> tuple이면 list로 변환
                 points = [list(points)]
-                
-            # 1. Coordinate Level 변환 (tuple -> list) & Point Level 구성
+
             clean_points = [ [float(p[0]), float(p[1])] for p in points ]
             clean_labels = [ int(l) for l in labels ]
 
-            # 2. Frame & Batch Level 추가
-            # 구조: [ [ points_list ] ] -> Batch 1, Frame 1
-            input_points = [[clean_points]]  
-            input_labels = [[clean_labels]]  
+            input_points = [[clean_points]]
+            input_labels = [[clean_labels]]
 
-            # Processor 호출 시 images도 리스트로 감싸서 배치 차원을 맞춰줍니다.
             inputs = self.processor(
-                images=[raw_image],         # [Batch]
-                input_points=input_points,  # [Batch, Frame, Point, Coord]
-                input_labels=input_labels,  # [Batch, Frame, Point]
+                images=[raw_image],
+                input_points=input_points,
+                input_labels=input_labels,
                 return_tensors="pt"
             ).to(self.device)
 
             with torch.no_grad():
                 outputs = self.model(**inputs)
 
-            # 후처리
+            # Raw logits (before sigmoid)
+            raw_logits = outputs.pred_masks.cpu()  # (B, F, num_masks, H_logit, W_logit)
+
+            # Post-process mask
             masks = self.processor.post_process_masks(
-                outputs.pred_masks.cpu(), 
+                raw_logits,
                 inputs["original_sizes"].cpu()
             )
-            
-            # 결과 추출 (Batch 0, Frame 0, Object 0)
+
             if len(masks) > 0:
-                # masks shape structure might vary, taking the first valid mask
                 best_mask = masks[0][0, 0, :, :].numpy()
-                
+
+                # Resize logits to original resolution (same as mask)
+                original_h, original_w = inputs["original_sizes"][0].tolist()
+                logit_lowres = raw_logits[0, 0, 0:1, :, :].unsqueeze(0).float()
+                logit_highres = torch.nn.functional.interpolate(
+                    logit_lowres,
+                    size=(int(original_h), int(original_w)),
+                    mode='bilinear',
+                    align_corners=False
+                )
+                logits_2d = logit_highres.squeeze().numpy()  # (H, W) float
+
         except Exception as e:
             print(f"Prediction Error: {e}")
             import traceback
             traceback.print_exc()
             raise e
-        
+
         finally:
-            # 메모리 정리
             inputs = None
             outputs = None
-            
+
             if self.device == "cuda":
                 torch.cuda.empty_cache()
-            
+
             gc.collect()
 
-        return best_mask
+        return best_mask, logits_2d
     
     def predict_text(self, image_path, text_prompt):
         """

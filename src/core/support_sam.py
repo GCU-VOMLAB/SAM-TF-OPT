@@ -35,17 +35,15 @@ class _SAMWorker(QObject):
     @pyqtSlot(str, object, object)
     def predict(self, image_path, points, labels):
         try:
-            # [수정 3] import 제거 및 객체 생성 로직 안전화
             if self._sam is None:
                 self._sam = SAMWrapper()
                 self._sam.load_model()
-            
-            # 이미 로드되어 있어도 확실히 로드 체크 (Wrapper 내부에서 처리하겠지만 안전장치)
+
             if not self._sam.is_loaded:
                 self._sam.load_model()
 
-            mask = self._sam.predict(image_path, points, labels)
-            self.predicted.emit(mask)
+            mask, logits = self._sam.predict(image_path, points, labels)
+            self.predicted.emit((mask, logits))
         except Exception:
             self.error.emit(traceback.format_exc())
 

@@ -72,15 +72,16 @@ class OptimizationWorker(QObject):
         self.use_pytorch = False
         self.pytorch_optimizer = None
 
-    def set_pytorch_optimizer(self, volume_data, spacing, initial_nodes, camera_info, 
-                            feature_analyzer=None, use_vtk_rendering=True, 
+    def set_pytorch_optimizer(self, volume_data, spacing, initial_nodes, camera_info,
+                            feature_analyzer=None, use_vtk_rendering=True,
                             vtk_resolution=None, target_range=None,
-                            initial_ray_directions=None, color_reference=None, gt_mask=None):  # ⭐ NEW!
+                            initial_ray_directions=None, color_reference=None, gt_mask=None,
+                            point_certainty_weights=None, sam_confidence=None):
 
         """PyTorch Optimizer 설정"""
         from src.core.diff_optimizer import DiffOptimizer
         import torch
-        
+
         # M1/M2 GPU 지원
         if torch.backends.mps.is_available():
             device = 'mps'
@@ -88,9 +89,9 @@ class OptimizationWorker(QObject):
             device = 'cuda'
         else:
             device = 'cpu'
-        
+
         print(f"🔧 Optimizer using device: {device}")
-        
+
         self.pytorch_optimizer = DiffOptimizer(
             volume_data=volume_data,
             spacing=spacing,
@@ -105,8 +106,10 @@ class OptimizationWorker(QObject):
             target_range=target_range,
             initial_ray_directions=initial_ray_directions,
             clipping_ranges=self.clipping_ranges,
-            color_reference=color_reference,  # ⭐ NEW!
-            gt_mask=gt_mask,  # ⭐ NEW!
+            color_reference=color_reference,
+            gt_mask=gt_mask,
+            point_certainty_weights=point_certainty_weights,
+            sam_confidence=sam_confidence,
         )
 
     def setup_result_folders(self):
