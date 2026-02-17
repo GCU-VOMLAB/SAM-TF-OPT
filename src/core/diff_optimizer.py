@@ -651,6 +651,8 @@ class DiffOptimizer:
         
         return mean_loss + 0.5 * std_loss
 
+
+
     def _calculate_loss(self, image_tensor, image_path, tf_module=None):
         """
         Redesigned loss function (v2) — No SAM in loop, fixed weights
@@ -668,6 +670,21 @@ class DiffOptimizer:
         """
         if tf_module is None:
             tf_module = self.tf
+
+        def soft_invisible_weight(acc_opacity, threshold=0.95, temperature=10.0):
+            """
+            acc_opacity가 높을수록 (막힘) → weight 높게
+            acc_opacity가 낮을수록 (보임) → weight 낮게
+            
+            Args:
+                acc_opacity: tensor of accumulated opacities (0~1)
+                threshold: visibility threshold (default 0.95)
+                temperature: sharpness of sigmoid (higher = more binary-like)
+            
+            Returns:
+                tensor of soft weights (0~1)
+            """
+            return torch.sigmoid(temperature * (acc_opacity - threshold))
 
         # 1. Project 3D points to 2D
         projection_results = self._project_points_to_2d(self.points_3d)
@@ -750,8 +767,23 @@ class DiffOptimizer:
                 if idx < len(self.point_certainty_weights):
                     point_weights[i] = self.point_certainty_weights[idx]
 
-        weighted_opacities = (all_opacities ** 2) * point_weights
-        transmittance_loss = weighted_opacities.sum() / point_weights.sum()
+        # ===== 수정 부분 시작 =====
+        # Soft invisible weighting (opacity 높을수록 weight 높음)
+        soft_invisible_weights = soft_invisible_weight(
+            all_opacities, 
+            threshold=0.95, 
+            temperature=10.0
+        )
+        
+        # Combined weighting: SAM certainty × soft invisible weight
+        combined_weights = point_weights * soft_invisible_weights
+        
+        # Transmittance loss with soft weighting
+        weighted_opacities = (all_opacities ** 2) * combined_weights
+        transmittance_loss = weighted_opacities.sum() / (combined_weights.sum() + 1e-8)
+        
+        # weighted_opacities = (all_opacities ** 2) * point_weights
+        # transmittance_loss = weighted_opacities.sum() / point_weights.sum()
 
         # =============================================
         # (2) L_target: preserve target tissue opacity
