@@ -151,7 +151,7 @@ class DiffOptimizer:
         self.tf = DifferentiableTF(
             initial_nodes, 
             volume_range=self.volume_range,
-            num_bins=64,
+            num_bins=128, #64,
             device=device
         )
 
@@ -744,6 +744,27 @@ class DiffOptimizer:
             opacity_val = opacity.item() if hasattr(opacity, 'item') else float(opacity)
             self.last_visibility_results[idx] = (is_vis, opacity_val)
 
+        # 초기 visible depth 저장 (첫 iteration에서만)
+        if not hasattr(self, 'initial_visible_depth_map'):
+            self.initial_visible_depth_map = {}
+            for sample, opacity, is_vis in zip(grid_samples, visibility_opacities, visibility_flags):
+                if is_vis and opacity.item() < 0.5:
+                    idx = sample['idx']
+                    self.initial_visible_depth_map[idx] = opacity.detach().clone()
+
+        # Visible preserve loss: 초기에 visible이었던 포인트의 depth 유지
+        visible_preserve_pairs = []
+        for sample, opacity, is_vis in zip(grid_samples, visibility_opacities, visibility_flags):
+            idx = sample['idx']
+            if idx in self.initial_visible_depth_map:
+                initial_depth = self.initial_visible_depth_map[idx]
+                visible_preserve_pairs.append((opacity - initial_depth).pow(2))
+
+        if len(visible_preserve_pairs) > 0:
+            visible_preserve_loss = torch.stack(visible_preserve_pairs).mean()
+        else:
+            visible_preserve_loss = torch.tensor(0.0, device=self.device, requires_grad=True)
+
         visible_count = sum(visibility_flags)
         total_count = len(visibility_flags)
         vis_ratio = visible_count / total_count if total_count > 0 else 0
@@ -858,11 +879,16 @@ class DiffOptimizer:
         w_reg = 15.0
         w_smooth = 5.0
 
+        visible_preserve_weight = 50.0
+        final_visible_preserve_loss = visible_preserve_loss * visible_preserve_weight
+
+
         loss_tensor = (
             transmittance_loss * w_trans +
             target_loss * w_target +
             regularization_loss * w_reg +
-            smoothness_loss * w_smooth
+            smoothness_loss * w_smooth +
+            final_visible_preserve_loss
         )
 
         loss_value = loss_tensor.item()
@@ -872,7 +898,7 @@ class DiffOptimizer:
         print(f"     target        = {target_loss.item() * w_target:.4f}")
         print(f"     reg(asym)     = {regularization_loss.item() * w_reg:.4f}")
         print(f"     smooth        = {smoothness_loss.item() * w_smooth:.4f}")
-
+        print(f"     visible_preserve = {final_visible_preserve_loss.item():.4f}")
         # SAM masks no longer computed in loop
         self.last_full_mask = None
         self.last_visible_mask = None

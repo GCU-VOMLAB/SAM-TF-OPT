@@ -569,7 +569,15 @@ class DifferentiableVolumeRenderer:
             accumulated_opacity = cumulative_opacity[-1]
             
             is_visible = accumulated_opacity.item() < opacity_threshold
-            
+
+
+            # Optical depth (normalized)
+            optical_depth_threshold = -torch.log(torch.tensor(1.0 - opacity_threshold + 1e-8, device=self.device))
+            optical_depth = -torch.log(transmittance[-1] + 1e-8)
+            normalized_depth = optical_depth / optical_depth_threshold
+
+
+
             if return_debug:
                 debug_data = {
                     't_values': t_values.detach().cpu().numpy(),
@@ -585,9 +593,9 @@ class DifferentiableVolumeRenderer:
                     'ray_length': ray_length.item(),
                     'num_steps': num_steps,
                 }
-                return accumulated_opacity, is_visible, debug_data
+                return normalized_depth, is_visible, debug_data
             
-            return accumulated_opacity, is_visible
+            return normalized_depth, is_visible
 
     def check_visibility_batch(self, points_3d, tf_module, opacity_threshold=0.95):
         """
@@ -599,7 +607,7 @@ class DifferentiableVolumeRenderer:
             opacity_threshold: float
             
         Returns:
-            accumulated_opacities: (N,) torch.Tensor - differentiable
+            normalized_depths: (N,) torch.Tensor - differentiable
             visibility_mask: (N,) bool tensor
         """
         N = points_3d.shape[0]
