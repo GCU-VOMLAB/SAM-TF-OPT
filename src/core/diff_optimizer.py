@@ -193,7 +193,7 @@ class DiffOptimizer:
         self.last_grid_samples = []
         self.last_visibility_results = {}
 
-        # Adam optimizer (미리 생성)
+        # Adam optimizer (미리 생성) learning_rate 조정하는 곳
         self.optimizer = torch.optim.Adam(
             self.tf.parameters(),
             lr=0.05,
@@ -517,142 +517,6 @@ class DiffOptimizer:
         
         return mean_loss + 0.5 * std_loss
 
-    def _save_ray_profiles_visualization(self, grid_samples, debug_data_list, visibility_flags):
-        """
-        Grid Sample별 Ray Opacity 프로파일 시각화
-        
-        Args:
-            grid_samples: list of {'idx': int, 'pt': (x, y)} 
-            debug_data_list: list of debug_data dicts from check_visibility
-            visibility_flags: list of bool (is_visible)
-        """
-        ray_profile_dir = os.path.join(self.temp_dir, "ray_profiles")
-        os.makedirs(ray_profile_dir, exist_ok=True)
-        
-        num_samples = len(grid_samples)
-        if num_samples == 0:
-            return
-        
-        # Grid layout 계산 (4x4 또는 적절한 크기)
-        cols = min(4, num_samples)
-        rows = (num_samples + cols - 1) // cols
-        
-        fig, axes = plt.subplots(rows, cols, figsize=(5 * cols, 4 * rows))
-        if num_samples == 1:
-            axes = np.array([[axes]])
-        elif rows == 1:
-            axes = axes.reshape(1, -1)
-        elif cols == 1:
-            axes = axes.reshape(-1, 1)
-        
-        for i, (sample, debug_data, is_visible) in enumerate(zip(grid_samples, debug_data_list, visibility_flags)):
-            row, col = i // cols, i % cols
-            ax = axes[row, col]
-            
-            idx = sample['idx']
-            pt = sample['pt']
-            
-            # Early exit case
-            if 'early_exit_reason' in debug_data:
-                ax.text(0.5, 0.5, f"Early Exit:\n{debug_data['early_exit_reason']}", 
-                       ha='center', va='center', transform=ax.transAxes, fontsize=12)
-                ax.set_title(f"Sample #{i} (idx={idx})\n2D: {pt}", fontsize=10)
-                continue
-            
-            t_values = debug_data['t_values']
-            intensities = debug_data['intensities']
-            raw_opacities = debug_data['raw_opacities']
-            effective_opacities = debug_data['effective_opacities']
-            cumulative_opacity = debug_data['cumulative_opacity']
-            is_target_tissue = debug_data['is_target_tissue']
-            is_clipped = debug_data['is_clipped']
-            opacity_threshold = debug_data['opacity_threshold']
-            
-            if len(t_values) == 0:
-                ax.text(0.5, 0.5, "No samples", ha='center', va='center', transform=ax.transAxes)
-                ax.set_title(f"Sample #{i} (idx={idx})", fontsize=10)
-                continue
-            
-            # Plot lines
-            ax.plot(t_values, intensities, 'gray', linewidth=1, alpha=0.7, label='Intensity')
-            ax.plot(t_values, raw_opacities, 'b-', linewidth=1.5, alpha=0.7, label='Raw Opacity')
-            ax.plot(t_values, effective_opacities, 'orange', linewidth=2, label='Effective Opacity')
-            ax.plot(t_values, cumulative_opacity, 'r-', linewidth=2, label='Cumulative Opacity')
-            
-            # Threshold line
-            ax.axhline(y=opacity_threshold, color='red', linestyle='--', alpha=0.5, label=f'Threshold ({opacity_threshold})')
-            
-            # Shade target tissue skip regions
-            if np.any(is_target_tissue):
-                for j in range(len(t_values)):
-                    if is_target_tissue[j]:
-                        ax.axvspan(t_values[max(0,j-1)], t_values[min(len(t_values)-1, j+1)], 
-                                  alpha=0.2, color='green')
-            
-            # Shade clipped regions
-            if np.any(is_clipped):
-                for j in range(len(t_values)):
-                    if is_clipped[j]:
-                        ax.axvspan(t_values[max(0,j-1)], t_values[min(len(t_values)-1, j+1)], 
-                                  alpha=0.2, color='purple')
-            
-            # Final accumulated opacity text
-            final_acc = cumulative_opacity[-1] if len(cumulative_opacity) > 0 else 0
-            visibility_str = "VISIBLE" if is_visible else "OCCLUDED"
-            color = 'green' if is_visible else 'red'
-            
-            ax.set_xlabel('Distance along ray')
-            ax.set_ylabel('Value (0-1)')
-            ax.set_ylim(-0.05, 1.1)
-            ax.set_title(f"Sample #{i} (idx={idx}) | {visibility_str}\n"
-                        f"Acc Opacity: {final_acc:.3f} | 2D: ({int(pt[0])}, {int(pt[1])})", 
-                        fontsize=9, color=color)
-            ax.grid(True, alpha=0.3)
-            
-            if i == 0:  # Only show legend on first subplot
-                ax.legend(loc='upper left', fontsize=7)
-        
-        # Hide unused subplots
-        for i in range(num_samples, rows * cols):
-            row, col = i // cols, i % cols
-            axes[row, col].axis('off')
-        
-        plt.tight_layout()
-        save_path = os.path.join(ray_profile_dir, f"ray_profiles_iter_{self.iteration:03d}.png")
-        plt.savefig(save_path, dpi=120)
-        plt.close()
-        
-        print(f"   📊 Ray profiles saved: {save_path}")
-        """Compute color loss for visible mask region"""
-        import torch.nn.functional as F
-        
-        if self.color_reference is None or self.last_visible_mask is None:
-            return torch.tensor(0.0, device=self.device, requires_grad=True)
-        
-        render_h, render_w = image_tensor.shape[:2]
-        
-        visible_mask_tensor = torch.tensor(self.last_visible_mask, dtype=torch.float32, device=self.device)
-        visible_mask_resized = F.interpolate(
-            visible_mask_tensor.unsqueeze(0).unsqueeze(0),
-            size=(render_h, render_w),
-            mode='nearest'
-        ).squeeze().bool()
-        
-        masked_pixels = image_tensor[visible_mask_resized]
-        
-        if masked_pixels.shape[0] == 0:
-            return torch.tensor(0.0, device=self.device, requires_grad=True)
-        
-        current_mean = masked_pixels.mean(dim=0)
-        current_std = masked_pixels.std(dim=0)
-        
-        mean_loss = ((current_mean - self.color_reference['mean']) ** 2).sum()
-        std_loss = ((current_std - self.color_reference['std']) ** 2).sum()
-        
-        return mean_loss + 0.5 * std_loss
-
-
-
     def _calculate_loss(self, image_tensor, image_path, tf_module=None):
         """
         Redesigned loss function (v2) — No SAM in loop, fixed weights
@@ -717,7 +581,7 @@ class DiffOptimizer:
                 if isinstance(initial_ray_dir, np.ndarray):
                     initial_ray_dir = torch.tensor(initial_ray_dir, dtype=torch.float32, device=self.device)
 
-            result = self.renderer.check_visibility(
+            result = self.renderer.check_visibility( #threshold 조정하는 곳 (기본 0.95)
                 point_3d, tf_module, opacity_threshold=0.95,
                 initial_ray_direction=initial_ray_dir,
                 point_intensity=None,

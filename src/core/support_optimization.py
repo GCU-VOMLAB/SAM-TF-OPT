@@ -204,7 +204,7 @@ class OptimizationWorker(QObject):
             self._save_points_overlay(image_path, visible_samples, all_samples, iter_num, visibility_results)
             
             # 5. Ray Profile 저장 (NEW)
-            self._save_ray_profiles(all_samples, visibility_results, iter_num)
+            # self._save_ray_profiles(all_samples, visibility_results, iter_num)
             
         except Exception as e:
             print(f"⚠️ Failed to save iteration {iter_num} results: {e}")
@@ -345,34 +345,86 @@ class OptimizationWorker(QObject):
         print(f"   📊 Ray profiles saved: {save_path}")
 
     def _save_tf_graph(self, nodes, iter_num):
-        """TF Graph 시각화 저장"""
+        """TF Graph 시각화 저장 - 색상별 filled tent 스타일"""
         import matplotlib
         matplotlib.use('Agg')
         import matplotlib.pyplot as plt
-        
+
         try:
-            opacity_lut = tf_nodes_to_opacity_lut(nodes, lut_size=256)
-            
-            fig, ax = plt.subplots(figsize=(10, 4))
-            ax.bar(range(256), opacity_lut, width=1, color='gray', alpha=0.8)
-            
             sorted_nodes = sorted(nodes, key=lambda x: x[0])
-            for node in sorted_nodes:
-                if node[4] > 0:
-                    x = int(node[0] * 255)
-                    y = node[4]
-                    ax.plot(x, y, 'ro', markersize=8)
-            
-            ax.set_xlabel('Intensity (0-255)')
-            ax.set_ylabel('Opacity (0-1)')
-            ax.set_title(f'Transfer Function - Iteration {iter_num}')
-            ax.set_ylim(0, 1)
+
+            # 고해상도 LUT (opacity + color)
+            lut_size = 512
+            x_vals = np.linspace(0, 255, lut_size)
+            opacity_vals = np.zeros(lut_size)
+            color_vals = np.zeros((lut_size, 3))
+
+            for i in range(lut_size):
+                intensity = x_vals[i] / 255.0
+                if intensity <= sorted_nodes[0][0]:
+                    opacity_vals[i] = sorted_nodes[0][4]
+                    color_vals[i] = sorted_nodes[0][1:4]
+                elif intensity >= sorted_nodes[-1][0]:
+                    opacity_vals[i] = sorted_nodes[-1][4]
+                    color_vals[i] = sorted_nodes[-1][1:4]
+                else:
+                    for j in range(len(sorted_nodes) - 1):
+                        if sorted_nodes[j][0] <= intensity <= sorted_nodes[j + 1][0]:
+                            denom = sorted_nodes[j + 1][0] - sorted_nodes[j][0]
+                            t = (intensity - sorted_nodes[j][0]) / denom if denom > 0 else 0
+                            opacity_vals[i] = sorted_nodes[j][4] * (1 - t) + sorted_nodes[j + 1][4] * t
+                            for c in range(3):
+                                color_vals[i, c] = sorted_nodes[j][1 + c] * (1 - t) + sorted_nodes[j + 1][1 + c] * t
+                            break
+
+            # --- 그리기 ---
+            fig, ax = plt.subplots(figsize=(10, 3), facecolor='white')
+            ax.set_facecolor('white')
+
+            # 각 노드 쌍 구간을 polygon으로 깔끔하게 채우기 (빈틈 제거 방식 적용)
+            for j in range(len(sorted_nodes) - 1):
+                x_start = sorted_nodes[j][0] * 255
+                x_end = sorted_nodes[j + 1][0] * 255
+                
+                y_start = sorted_nodes[j][4]
+                y_end = sorted_nodes[j + 1][4]
+
+                # 두 노드의 opacity가 모두 0에 가까우면 그릴 필요 없음
+                if y_start < 0.001 and y_end < 0.001:
+                    continue
+
+                # 구간 대표 색상: 두 노드 중 Opacity(y값)가 더 높은 쪽의 색상을 사용 (기존 peak_idx 로직 대체)
+                if y_start >= y_end:
+                    seg_color = [max(0, min(1, c)) for c in sorted_nodes[j][1:4]]
+                else:
+                    seg_color = [max(0, min(1, c)) for c in sorted_nodes[j+1][1:4]]
+
+                # 512개 배열을 마스킹하지 않고, 정확한 시작점과 끝점을 이용해 사각형/사다리꼴 생성
+                poly_x = [x_start, x_end, x_end, x_start]
+                poly_y = [y_start, y_end, 0, 0]
+
+                # 핵심 해결책: edgecolor를 seg_color로 동일하게 맞추고 약간의 두께(linewidth)를 주어 경계선 틈새를 메움
+                ax.fill(poly_x, poly_y, color=seg_color, alpha=0.9, edgecolor=seg_color, linewidth=0.4)
+
+            # 전체 opacity outline (검정 선)
+            ax.plot(x_vals, opacity_vals, color='black', linewidth=1.0, alpha=0.6)
+
             ax.set_xlim(0, 255)
-            ax.grid(True, alpha=0.3)
-            plt.tight_layout()
+            ax.set_ylim(0, min(1.0, np.max(opacity_vals) * 1.2 + 0.05))
+            ax.set_title(f'Transfer Function — Iteration {iter_num}', fontsize=10, fontweight='bold')
+            ax.set_xticks([])
+            ax.set_yticks([])
             
+            # 네모 테두리
+            for spine in ax.spines.values():
+                spine.set_visible(True)
+                spine.set_color("#000000")
+                spine.set_linewidth(2.0)
+                
+            plt.tight_layout()
+
             save_path = os.path.join(self.tf_graphs_dir, f"iter_{iter_num:03d}.png")
-            plt.savefig(save_path, dpi=100)
+            plt.savefig(save_path, dpi=150, facecolor='white', bbox_inches='tight')
             plt.close()
             
         except Exception as e:
@@ -423,9 +475,14 @@ class OptimizationWorker(QObject):
             print(f"⚠️ Points overlay save failed: {e}")
 
     def run(self):
+        import time
+        start_time = time.time()
         try:
             self.setup_result_folders()
             
+            if self.pytorch_optimizer and hasattr(self.pytorch_optimizer, 'initial_nodes'):
+                self._save_tf_graph(self.pytorch_optimizer.initial_nodes, 0)
+
             if hasattr(self, 'renderer_ref') and self.renderer_ref:
                 self.save_reprojected_gt_mask(self.renderer_ref)
             
@@ -445,6 +502,8 @@ class OptimizationWorker(QObject):
             traceback.print_exc()
             self.error_occurred.emit(str(e))
         finally:
+            elapsed = time.time() - start_time
+            print(f"⏱️ Total optimization time: {elapsed*1000:.0f}ms ({elapsed:.2f}s)")
             self.finished.emit()
 
     def _run_nelder_mead_optimization(self):

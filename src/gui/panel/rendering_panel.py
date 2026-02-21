@@ -375,7 +375,7 @@ class RenderingPanel(BasePanel):
                             self.zoom_slider.setValue(zoom_value)
                         
                         self.emit_status(f"Camera state loaded")
-                        QMessageBox.information(self, "Load Complete", "Camera state loaded!")
+                        # QMessageBox.information(self, "Load Complete", "Camera state loaded!")
                     else:
                         QMessageBox.warning(self, "Warning", "Failed to apply camera state")
                 else:
