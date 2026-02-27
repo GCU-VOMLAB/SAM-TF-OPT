@@ -196,7 +196,7 @@ class DiffOptimizer:
         # Adam optimizer (미리 생성) learning_rate 조정하는 곳
         self.optimizer = torch.optim.Adam(
             self.tf.parameters(),
-            lr=0.05,
+            lr=0.01,
             betas=(0.9, 0.999)
         )
 

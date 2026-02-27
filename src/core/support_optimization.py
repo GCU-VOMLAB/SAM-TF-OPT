@@ -71,6 +71,10 @@ class OptimizationWorker(QObject):
         # PyTorch 옵션
         self.use_pytorch = False
         self.pytorch_optimizer = None
+        
+        # [NEW] Visibility-based 옵션
+        self.use_visibility = False
+        self.visibility_optimizer = None
 
     def set_pytorch_optimizer(self, volume_data, spacing, initial_nodes, camera_info,
                             feature_analyzer=None, use_vtk_rendering=True,
@@ -110,6 +114,31 @@ class OptimizationWorker(QObject):
             gt_mask=gt_mask,
             point_certainty_weights=point_certainty_weights,
             sam_confidence=sam_confidence,
+        )
+
+    def set_visibility_optimizer(self, volume_data, spacing, initial_nodes, camera_info,
+                                  segmentation_mask):
+        """[NEW] Visibility-based Optimizer 설정"""
+        from src.core.visibility_optimizer import VisibilityOptimizer
+        import torch
+
+        # Device 선택
+        if torch.backends.mps.is_available():
+            device = 'mps'
+        elif torch.cuda.is_available():
+            device = 'cuda'
+        else:
+            device = 'cpu'
+
+        print(f"🔧 Visibility Optimizer using device: {device}")
+
+        self.visibility_optimizer = VisibilityOptimizer(
+            volume_data=volume_data,
+            spacing=spacing,
+            initial_nodes=initial_nodes,
+            camera_info=camera_info,
+            segmentation_mask=segmentation_mask,
+            device=device,
         )
 
     def setup_result_folders(self):
@@ -155,9 +184,11 @@ class OptimizationWorker(QObject):
             
             for x, y in pts_2d:
                 if 0 <= x < width and 0 <= y < height:
-                    for dy in range(-3, 4):
-                        for dx in range(-3, 4):
-                            if dx * dx + dy * dy <= 9:
+                    # 반지름 1로 줄이기
+                    for dy in range(-1, 2):
+                        for dx in range(-1, 2):
+                            if dx * dx + dy * dy <= 1:
+
                                 nx, ny = x + dx, y + dy
                                 if 0 <= nx < width and 0 <= ny < height:
                                     reprojected_mask[ny, nx] = 255
@@ -455,7 +486,7 @@ class OptimizationWorker(QObject):
                 
                 is_visible = idx in visible_indices
                 color = (0, 255, 0) if is_visible else (255, 0, 0)
-                radius = 5
+                radius = 2
                 
                 draw.ellipse([x - radius, y - radius, x + radius, y + radius], 
                             fill=color, outline=(255, 255, 255), width=2)
@@ -480,8 +511,21 @@ class OptimizationWorker(QObject):
         try:
             self.setup_result_folders()
             
+            # [NEW] Visibility-based 모드
+            if self.use_visibility:
+                if not self.visibility_optimizer:
+                    raise ValueError("Visibility Optimizer has not been initialized.")
+                
+                if hasattr(self.visibility_optimizer, 'initial_nodes'):
+                    self._save_tf_graph(self.visibility_optimizer.initial_nodes, 0)
+                
+                final_nodes = self._run_visibility_optimization()
+                self.result_ready.emit(final_nodes)
+                return
+            
             if self.pytorch_optimizer and hasattr(self.pytorch_optimizer, 'initial_nodes'):
-                self._save_tf_graph(self.pytorch_optimizer.initial_nodes, 0)
+                initial_lut_nodes = self.pytorch_optimizer.tf.to_nodes_direct()
+                self._save_tf_graph(initial_lut_nodes, 0)
 
             if hasattr(self, 'renderer_ref') and self.renderer_ref:
                 self.save_reprojected_gt_mask(self.renderer_ref)
@@ -628,6 +672,45 @@ class OptimizationWorker(QObject):
         
         return self.pytorch_optimizer.get_best_nodes()
     
+
+    def _run_visibility_optimization(self):
+        """[NEW] Visibility-based 최적화 실행"""
+        print("🚀 Starting VISIBILITY-BASED optimization...")
+        
+        num_iterations = 100
+        
+        # Visibility map 저장 경로를 optimizer에 전달
+        vis_map_dir = os.path.join(self.result_base_dir, "visibility_maps")
+        os.makedirs(vis_map_dir, exist_ok=True)
+        self.visibility_optimizer.vis_map_save_dir = vis_map_dir
+        
+        def step_callback(result):
+            new_nodes = result['nodes']
+            iteration = result['iteration']
+            
+            # GUI 업데이트 (Render Sync) → 렌더링 이미지도 캡처됨
+            self.sync_mutex.lock()
+            self.latest_image_path = None
+            self.request_render_sync.emit(new_nodes)
+            is_signaled = self.sync_condition.wait(self.sync_mutex, 2000)
+            image_path = self.latest_image_path
+            self.sync_mutex.unlock()
+            
+            # 렌더링 이미지 저장
+            if image_path and os.path.exists(image_path):
+                import shutil
+                rendering_dest = os.path.join(self.rendering_dir, f"iter_{iteration:03d}.png")
+                shutil.copy(image_path, rendering_dest)
+            
+            # TF graph 저장
+            self._save_tf_graph(new_nodes, iteration)
+        
+        final_nodes = self.visibility_optimizer.optimize(
+            num_iterations=num_iterations,
+            callback=step_callback
+        )
+        
+        return final_nodes
 
     def set_rendered_image(self, path):
         """메인 스레드가 렌더링 완료 후 호출하는 함수"""

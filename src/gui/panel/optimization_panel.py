@@ -27,6 +27,9 @@ class OptimizationPanel(BasePanel):
     # [NEW] 텍스트 프롬프트 요청 시그널 추가 (text_promt)
     run_text_sam_requested = pyqtSignal(str)
 
+    # [NEW] Visibility-based optimization 시그널
+    run_visibility_optimization_requested = pyqtSignal(dict)
+
     def __init__(self):
         self.is_set_mode = False
         self.current_point_type = "positive"
@@ -145,9 +148,10 @@ class OptimizationPanel(BasePanel):
 
         optimizer_layout.addWidget(QLabel(" Method:"))
 
-        self.nelder_mead_radio = QPushButton("Nelder-Mead (Stable)")
+        self.nelder_mead_radio = QPushButton("Visibility-based (Comp.)")
         self.nelder_mead_radio.setCheckable(True)
         self.nelder_mead_radio.setStyleSheet(base_btn_style)
+        self.nelder_mead_radio.setToolTip("Comparison method: Visibility-based TF optimization using 3D segmentation mask")
 
         self.pytorch_radio = QPushButton("PyTorch Gradient (Fast)")
         self.pytorch_radio.setCheckable(True)
@@ -228,6 +232,17 @@ class OptimizationPanel(BasePanel):
         최적화 버튼 클릭 시:
         직접 로직을 돌리지 않고 파라미터만 모아서 MainWindow로 시그널 발송
         """
+        # Visibility-based mode: segmentation 필요, SAM 불필요
+        if self.nelder_mead_radio.isChecked():
+            params = {
+                'maxiter': self.thresh_slider.value(),
+                'ftol': self.spin_ftol.value(),
+                'use_visibility': True,
+            }
+            self.run_visibility_optimization_requested.emit(params)
+            return
+        
+        # PyTorch (Adam) mode: SAM 결과 필요
         if not hasattr(self, 'last_analyzer_result') or self.last_analyzer_result is None:
             QMessageBox.warning(self, "Warning", "먼저 SAM을 실행하여 분석 데이터를 생성해주세요.")
             return

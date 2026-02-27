@@ -36,6 +36,7 @@ class VolumeRenderingMainWindow(QMainWindow):
         
         self.volume_data = None
         self.voxel_spacing = (1.0, 1.0, 1.0)
+        self.segmentation_data = None  # [NEW] 3D binary segmentation mask
         
         self.sam_model = SAMService()
         self.sam_model.loaded.connect(lambda: print("SAM loaded"))
@@ -128,6 +129,14 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.optimization_panel.tf_update_requested.connect(self.tf_panel.apply_external_nodes)
         self.optimization_panel.run_optimization_requested.connect(self.start_optimization_process)
         self.optimization_panel.run_text_sam_requested.connect(self.on_run_text_sam)  # [NEW] 텍스트 SAM 연결
+        
+        # [NEW] Segmentation 로드 시그널
+        self.file_panel.segmentation_loaded.connect(self.on_segmentation_loaded)
+        
+        # [NEW] Visibility-based optimization 시그널
+        self.optimization_panel.run_visibility_optimization_requested.connect(
+            self.start_visibility_optimization_process
+        )
 
         # 렌더러의 2D 피킹 시그널 연결
         if hasattr(self.rendering_panel.vtk_renderer, 'point_2d_picked'):
@@ -346,6 +355,10 @@ class VolumeRenderingMainWindow(QMainWindow):
             # - 'picked_points': List of (x, y, z) world coordinates
             # - 'picked_intensities': List of intensity values at picked points
             # - 'target_range': (min, max) intensity range of targets
+
+            sam_points_data = self.optimization_panel.picked_points  # points_data 대신 이걸로
+            sam_screen_coords = np.array([[pt['pos'][0], pt['pos'][1]] for pt in sam_points_data])
+            analyzer.visualize_sam_point_opacity(sam_screen_coords, tf_lut, save_dir="ray_profiles_sam_points")
             
             if len(results.get('picked_intensities', [])) > 0:
                 # ⭐⭐⭐ Intensity 필터링 ⭐⭐⭐
@@ -814,6 +827,98 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.statusBar().showMessage("Optimization Completed.")
         QMessageBox.information(self, "Success", "최적화가 완료되었습니다.")
         # 최종 TF 적용은 이미 handle_sync_render_request의 마지막 호출로 되어있음
+
+    # [NEW] Segmentation 로드 핸들러
+    def on_segmentation_loaded(self, seg_data):
+        """Segmentation 데이터 저장"""
+        self.segmentation_data = seg_data
+        print(f"✅ Segmentation stored in MainWindow: shape={seg_data.shape}")
+
+    # [NEW] Visibility-based Optimization 시작
+    def start_visibility_optimization_process(self, params):
+        """Visibility-based TF optimization 시작 (comparison method)"""
+        
+        # 1. Segmentation 체크
+        if self.segmentation_data is None:
+            QMessageBox.warning(self, "Error", 
+                "Segmentation mask가 로드되지 않았습니다.\n"
+                "먼저 '🧩 Load Segmentation' 버튼으로 segmentation을 로드해주세요.")
+            return
+        
+        if self.volume_data is None:
+            QMessageBox.warning(self, "Error", "볼륨 데이터가 로드되지 않았습니다.")
+            return
+        
+        # 2. 데이터 준비
+        volume_data = self.volume_data
+        spacing = self.voxel_spacing
+        initial_nodes = self.tf_panel.tf_widget.get_nodes()
+        
+        # Camera 정보 가져오기
+        camera = self.rendering_panel.vtk_renderer.renderer.GetActiveCamera()
+        camera_info = {
+            'position': camera.GetPosition(),
+            'focal_point': camera.GetFocalPoint(),
+            'view_up': camera.GetViewUp(),
+            'view_angle': camera.GetViewAngle()
+        }
+        
+        vol_name = getattr(self, 'current_volume_name', 'UnknownVolume')
+        vol_name = vol_name.replace(" ", "_").split('.')[0]
+        
+        # 3. Worker & Thread 생성
+        self.opt_thread = QThread()
+        
+        # Visibility 모드에서는 SAM 관련 데이터 불필요 → dummy 값 전달
+        self.opt_worker = OptimizationWorker(
+            optimizer=None,
+            sam_wrapper=None,
+            gt_mask=None,
+            gt_text_mask=None,
+            points_2d=None,
+            projected_2d_points=[],
+            initial_3d_points=[],
+            text_points_2d=None,
+            projected_text_2d_points=[],
+            clipping_ranges=self.tf_panel.get_clipping_ranges()
+        )
+        
+        # 4. Visibility Optimizer 초기화
+        try:
+            self.opt_worker.set_visibility_optimizer(
+                volume_data=volume_data,
+                spacing=spacing,
+                initial_nodes=initial_nodes,
+                camera_info=camera_info,
+                segmentation_mask=self.segmentation_data,
+            )
+            
+            self.opt_worker.use_visibility = True
+            self.opt_worker.optimization_method_name = "Visibility-based"
+            self.opt_worker.volume_name = vol_name
+            
+            print(f"✅ Visibility Optimizer initialized.")
+            
+        except Exception as e:
+            print(f"❌ Visibility Optimizer initialization failed: {e}")
+            import traceback
+            traceback.print_exc()
+            QMessageBox.warning(self, "Error", f"Visibility Optimizer 초기화 실패:\n{e}")
+            return
+        
+        # 5. Thread 연결 & 시작
+        self.opt_worker.moveToThread(self.opt_thread)
+        
+        self.opt_thread.started.connect(self.opt_worker.run)
+        self.opt_worker.finished.connect(self.opt_thread.quit)
+        self.opt_worker.finished.connect(self.opt_worker.deleteLater)
+        self.opt_thread.finished.connect(self.opt_thread.deleteLater)
+        
+        self.opt_worker.request_render_sync.connect(self.handle_sync_render_request)
+        self.opt_worker.result_ready.connect(self.on_optimization_finished)
+        
+        self.statusBar().showMessage("Running Visibility-based Optimization...")
+        self.opt_thread.start()
 
 
     def closeEvent(self, e):
