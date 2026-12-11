@@ -109,8 +109,76 @@ class VTKPointOverlay:
         return self.points_data.copy()
 
 
+class VTKRectangleOverlay:
+    """Display-coordinate rectangle used for image-space ROI selection."""
+
+    def __init__(self, renderer):
+        self.renderer = renderer
+        self.visible = False
+        self.rectangle = None
+        self._added = False
+
+        self.points = vtk.vtkPoints()
+        self.points.SetNumberOfPoints(5)
+
+        polyline = vtk.vtkPolyLine()
+        polyline.GetPointIds().SetNumberOfIds(5)
+        for index in range(5):
+            polyline.GetPointIds().SetId(index, index)
+
+        lines = vtk.vtkCellArray()
+        lines.InsertNextCell(polyline)
+
+        self.poly_data = vtk.vtkPolyData()
+        self.poly_data.SetPoints(self.points)
+        self.poly_data.SetLines(lines)
+
+        mapper = vtk.vtkPolyDataMapper2D()
+        mapper.SetInputData(self.poly_data)
+
+        self.actor = vtk.vtkActor2D()
+        self.actor.SetMapper(mapper)
+        self.actor.GetProperty().SetColor(1.0, 1.0, 0.2)
+        self.actor.GetProperty().SetLineWidth(2.0)
+
+    def set_rectangle(self, x0, y0, x1, y1):
+        x_min, x_max = sorted((float(x0), float(x1)))
+        y_min, y_max = sorted((float(y0), float(y1)))
+        self.rectangle = (x_min, y_min, x_max, y_max)
+        corners = (
+            (x_min, y_min, 0.0),
+            (x_max, y_min, 0.0),
+            (x_max, y_max, 0.0),
+            (x_min, y_max, 0.0),
+            (x_min, y_min, 0.0),
+        )
+        for index, point in enumerate(corners):
+            self.points.SetPoint(index, point)
+        self.points.Modified()
+        self.poly_data.Modified()
+        self.set_visible(True)
+
+    def has_rectangle(self):
+        return self.rectangle is not None
+
+    def clear(self):
+        self.rectangle = None
+        self.set_visible(False)
+
+    def set_visible(self, visible):
+        self.visible = bool(visible) and self.has_rectangle()
+        if self.visible and not self._added:
+            self.renderer.AddActor2D(self.actor)
+            self._added = True
+        elif not self.visible and self._added:
+            self.renderer.RemoveActor2D(self.actor)
+            self._added = False
+
+
 class VTKVolumeRenderer(QWidget):
     camera_angles_changed = pyqtSignal(float, float)
+    roi_changed = pyqtSignal(float, float, float, float)
+    roi_cleared = pyqtSignal()
     point_2d_picked = pyqtSignal(int, int)  # VTK 디스플레이 좌표 (좌하단 기준)
 
     def __init__(self):
@@ -137,9 +205,14 @@ class VTKVolumeRenderer(QWidget):
         self.picking_enabled = False
         self.current_pick_type = "positive"
         self.picking_observer_tag = None
+        self.roi_selection_enabled = False
+        self.roi_dragging = False
+        self.roi_start_position = None
+        self.roi_observer_tags = []
         
         # ✅ VTK 네이티브 2D 오버레이
         self.point_overlay = VTKPointOverlay(self.renderer)
+        self.roi_overlay = VTKRectangleOverlay(self.renderer)
 
         # 렌더링 데이터
         self.volume_data = None # Wx. H x D numpy array
@@ -169,6 +242,8 @@ class VTKVolumeRenderer(QWidget):
         try:
             if hasattr(self, 'point_overlay'):
                 self.point_overlay.clear_points()
+            if hasattr(self, 'roi_overlay'):
+                self.roi_overlay.clear()
             if hasattr(self, 'renderer') and self.renderer:
                 camera = self.renderer.GetActiveCamera()
                 if camera:
@@ -196,6 +271,17 @@ class VTKVolumeRenderer(QWidget):
         self.point_overlay.set_visible(visible)
         self.vtk_widget.GetRenderWindow().Render()
 
+    def set_roi_overlay_visible(self, visible):
+        self.roi_overlay.set_visible(visible)
+        self.vtk_widget.GetRenderWindow().Render()
+
+    def clear_roi(self):
+        self.roi_dragging = False
+        self.roi_start_position = None
+        self.roi_overlay.clear()
+        self.vtk_widget.GetRenderWindow().Render()
+        self.roi_cleared.emit()
+
     # ============================================================
     # 피킹 및 카메라 제어
     # ============================================================
@@ -219,6 +305,15 @@ class VTKVolumeRenderer(QWidget):
         self.point_overlay.set_visible(enabled)
         self.vtk_widget.GetRenderWindow().Render()
 
+    def set_roi_selection_enabled(self, enabled):
+        """Enable drag-to-select ROI while preserving the last rectangle."""
+        self.roi_selection_enabled = bool(enabled)
+        self.roi_dragging = False
+        self.roi_start_position = None
+        if self.roi_overlay.has_rectangle():
+            self.roi_overlay.set_visible(True)
+        self.vtk_widget.GetRenderWindow().Render()
+
     def setup_picking_observer(self):
         """마우스 클릭 이벤트 관찰자 설정"""
         if self.picking_observer_tag is not None:
@@ -238,6 +333,79 @@ class VTKVolumeRenderer(QWidget):
         
         # 시그널 발생 (VTK 좌표 그대로)
         self.point_2d_picked.emit(vtk_x, vtk_y)
+
+    def setup_roi_observers(self):
+        for tag in self.roi_observer_tags:
+            self.interactor.RemoveObserver(tag)
+        self.roi_observer_tags = [
+            self.interactor.AddObserver(
+                "LeftButtonPressEvent", self.on_roi_left_button_press, 11.0
+            ),
+            self.interactor.AddObserver(
+                "MouseMoveEvent", self.on_roi_mouse_move, 11.0
+            ),
+            self.interactor.AddObserver(
+                "LeftButtonReleaseEvent", self.on_roi_left_button_release, 11.0
+            ),
+        ]
+
+    def _clamped_event_position(self):
+        width, height = self.vtk_widget.GetRenderWindow().GetSize()
+        x, y = self.interactor.GetEventPosition()
+        x = max(0, min(int(x), max(0, width - 1)))
+        y = max(0, min(int(y), max(0, height - 1)))
+        return x, y
+
+    @staticmethod
+    def vtk_rectangle_to_normalized_image_roi(rectangle, width, height):
+        """Convert VTK bottom-left pixels to normalized top-left ROI edges."""
+        if width <= 0 or height <= 0:
+            raise ValueError("Render size must be positive.")
+        x_min, y_min, x_max, y_max = rectangle
+        return (
+            max(0.0, min(1.0, x_min / float(width))),
+            max(0.0, min(1.0, (height - 1 - y_max) / float(height))),
+            max(0.0, min(1.0, (x_max + 1) / float(width))),
+            max(0.0, min(1.0, (height - y_min) / float(height))),
+        )
+
+    def on_roi_left_button_press(self, obj, event):
+        if not self.roi_selection_enabled:
+            return
+        self.roi_start_position = self._clamped_event_position()
+        self.roi_dragging = True
+        x, y = self.roi_start_position
+        self.roi_overlay.set_rectangle(x, y, x, y)
+        self.vtk_widget.GetRenderWindow().Render()
+
+    def on_roi_mouse_move(self, obj, event):
+        if not self.roi_selection_enabled or not self.roi_dragging:
+            return
+        x0, y0 = self.roi_start_position
+        x1, y1 = self._clamped_event_position()
+        self.roi_overlay.set_rectangle(x0, y0, x1, y1)
+        self.vtk_widget.GetRenderWindow().Render()
+
+    def on_roi_left_button_release(self, obj, event):
+        if not self.roi_selection_enabled or not self.roi_dragging:
+            return
+
+        x0, y0 = self.roi_start_position
+        x1, y1 = self._clamped_event_position()
+        self.roi_dragging = False
+        self.roi_start_position = None
+
+        if abs(x1 - x0) < 2 or abs(y1 - y0) < 2:
+            self.clear_roi()
+            return
+
+        self.roi_overlay.set_rectangle(x0, y0, x1, y1)
+        width, height = self.vtk_widget.GetRenderWindow().GetSize()
+        normalized = self.vtk_rectangle_to_normalized_image_roi(
+            self.roi_overlay.rectangle, width, height
+        )
+        self.roi_changed.emit(*normalized)
+        self.vtk_widget.GetRenderWindow().Render()
 
     # ============================================================
     # 기존 메서드들
@@ -421,6 +589,7 @@ class VTKVolumeRenderer(QWidget):
         style.SetMotionFactor(2.0)
         self.renderer.GetActiveCamera().AddObserver('ModifiedEvent', self.on_camera_modified)
         self.setup_picking_observer()
+        self.setup_roi_observers()
 
     def on_camera_modified(self, obj, event):
         if hasattr(self, 'camera_controller') and self.camera_controller.is_sync_in_progress():
@@ -496,6 +665,8 @@ class VTKVolumeRenderer(QWidget):
 
     def save_current_rendering(self, use_square_ratio=False): return self.screenshot_manager.save_current_rendering(use_square_ratio)
     def export_screenshot(self, filename, resolution=(1920, 1080)): return self.screenshot_manager.export_screenshot(filename, resolution)
+    def save_segmentation_snapshot(self, segmentation_mask, filename, use_square_ratio=False):
+        return self.screenshot_manager.save_segmentation_snapshot(segmentation_mask, filename, use_square_ratio)
 
     def get_world_position_from_display(self, x, y):
         """[Tracking] 화면 클릭(2D) -> 3D World 좌표 반환"""

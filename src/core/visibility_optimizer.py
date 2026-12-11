@@ -49,7 +49,8 @@ class VisibilityOptimizer:
     
     def __init__(self, volume_data, spacing, initial_nodes, camera_info,
                  segmentation_mask, device='cuda',
-                 num_samples_per_ray=128, render_resolution=256):
+                 num_samples_per_ray=128, render_resolution=256,
+                 target_visibility=None):
         """
         Args:
             volume_data: numpy array (X, Y, Z) - raw volume
@@ -60,6 +61,8 @@ class VisibilityOptimizer:
             device: 'cuda', 'mps', or 'cpu'
             num_samples_per_ray: samples along each ray
             render_resolution: resolution for ray casting (width=height)
+            target_visibility: fixed visibility target (0..1). Falls back to
+                0.407 if not provided, matching the previous hardcoded value.
         """
         self.device = device
         self.camera_info = camera_info
@@ -67,6 +70,7 @@ class VisibilityOptimizer:
         self.spacing = spacing
         self.initial_nodes = initial_nodes
         self.render_resolution = render_resolution
+        self.configured_target_visibility = target_visibility
         
         # Volume range
         self.volume_range = (volume_data.min(), volume_data.max())
@@ -333,11 +337,15 @@ class VisibilityOptimizer:
         
         if self.initial_visibility is None:
             self.initial_visibility = current_visibility.detach().clone()
-            # self.target_visibility = self.initial_visibility * 1.2
-            self.target_visibility = torch.tensor(0.407, device=self.device)
+            target = (
+                self.configured_target_visibility
+                if self.configured_target_visibility is not None
+                else 0.407
+            )
+            self.target_visibility = torch.tensor(target, device=self.device)
             print(f"📊 Initial visibility (mean over ROI rays): {self.initial_visibility.item():.6f}")
             print(f"📊 ROI rays: {self._last_num_roi_rays} / {self.render_resolution**2} total rays")
-            print(f"🎯 Target visibility (×1.2): {self.target_visibility.item():.6f}")
+            print(f"🎯 Target visibility: {self.target_visibility.item():.6f}")
         
         # Calculate loss
         loss_value, loss_tensor, loss_components = self._calculate_loss(current_visibility)
@@ -357,10 +365,10 @@ class VisibilityOptimizer:
         self.visibility_history.append(vis_val)
         self.loss_history.append(loss_value)
         
-        # Check convergence: visibility reached target
-        if vis_val >= target_val:
+        # Check convergence: visibility within tolerance of target
+        if abs(vis_val - target_val) <= 0.01:
             self.converged = True
-            print(f"   🎯 Target visibility reached! ({vis_val:.4f} >= {target_val:.4f})")
+            print(f"   🎯 Target visibility reached! (|{vis_val:.4f} - {target_val:.4f}| <= 0.01)")
         
         # Update best
         if loss_value < self.best_loss:
@@ -402,21 +410,15 @@ class VisibilityOptimizer:
         self.visibility_history = []
         self.loss_history = []
         
-        consecutive_converged = 0
-        
         for i in range(num_iterations):
             result = self.optimize_step()
-            
+
             if callback:
                 callback(result)
-            
+
             if self.converged:
-                consecutive_converged += 1
-                if consecutive_converged >= 3:
-                    print(f"✅ Visibility target reached — stopping at iteration {i + 1}")
-                    break
-            else:
-                consecutive_converged = 0
+                print(f"✅ Visibility target reached — stopping at iteration {i + 1}")
+                break
         
         # Save final visualization
         self._save_convergence_plot()
@@ -504,6 +506,22 @@ class VisibilityOptimizer:
     
     def get_current_nodes(self):
         return self.tf.to_nodes_direct()
-    
+
     def get_best_nodes(self):
         return self.best_nodes
+
+
+def score_segmentation_visibility(visibility_optimizer, nodes):
+    """Score TF `nodes` against visibility_optimizer's segmentation without
+    touching its Adam state (read-only use of compute_visibility)."""
+    from src.core.diff_transfer_function import DifferentiableTF
+
+    tf_module = DifferentiableTF(
+        nodes,
+        volume_range=visibility_optimizer.volume_range,
+        num_bins=128,
+        device=visibility_optimizer.device,
+    )
+    with torch.no_grad():
+        visibility, _ = visibility_optimizer.compute_visibility(tf_module=tf_module)
+    return float(visibility.item())

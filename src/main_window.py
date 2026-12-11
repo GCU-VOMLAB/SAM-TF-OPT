@@ -22,6 +22,10 @@ from src.core.support_sam import SAMService
 from src.core.feature_analyzer import FeatureAnalyzer
 from src.core.tf_optimizer import TFOptimizer
 from src.core.support_optimization import OptimizationWorker
+from src.core.support_saliency import (
+    HDCTSaliencyCheckWorker,
+    ImageSaliencyOptimizationWorker,
+)
 from src.core.utils.tf_utils import find_target_range_from_tents
 
 class VolumeRenderingMainWindow(QMainWindow):
@@ -37,6 +41,7 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.volume_data = None
         self.voxel_spacing = (1.0, 1.0, 1.0)
         self.segmentation_data = None  # [NEW] 3D binary segmentation mask
+        self.image_saliency_roi = None
         
         self.sam_model = SAMService()
         self.sam_model.loaded.connect(lambda: print("SAM loaded"))
@@ -125,6 +130,15 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.optimization_panel.point_type_changed.connect(self.on_point_type_changed)
         self.optimization_panel.check_sam.connect(self.on_check_sam)
         self.optimization_panel.points_updated.connect(self.on_points_updated)
+        self.optimization_panel.image_roi_mode_changed.connect(
+            self.on_image_roi_mode_changed
+        )
+        self.optimization_panel.check_image_saliency_requested.connect(
+            self.on_check_image_saliency
+        )
+        self.optimization_panel.run_image_saliency_optimization_requested.connect(
+            self.start_image_saliency_optimization_process
+        )
         
         self.optimization_panel.tf_update_requested.connect(self.tf_panel.apply_external_nodes)
         self.optimization_panel.run_optimization_requested.connect(self.start_optimization_process)
@@ -141,9 +155,21 @@ class VolumeRenderingMainWindow(QMainWindow):
         # 렌더러의 2D 피킹 시그널 연결
         if hasattr(self.rendering_panel.vtk_renderer, 'point_2d_picked'):
             self.rendering_panel.vtk_renderer.point_2d_picked.connect(self.on_point_2d_picked)
+        if hasattr(self.rendering_panel.vtk_renderer, 'roi_changed'):
+            self.rendering_panel.vtk_renderer.roi_changed.connect(
+                self.on_image_roi_changed
+            )
+            self.rendering_panel.vtk_renderer.roi_cleared.connect(
+                self.on_image_roi_cleared
+            )
+
+        # [NEW] Save Image 클릭 시 현재 뷰의 segmentation도 함께 저장
+        self.rendering_panel.rendering_saved.connect(self.on_rendering_saved)
 
     def on_set_mode_changed(self, enabled):
         """Set 모드 변경 시 데이터 및 화면 강제 초기화"""
+        if enabled and self.optimization_panel.image_roi_btn.isChecked():
+            self.optimization_panel.image_roi_btn.setChecked(False)
         
         # 1. 데이터 초기화
         self.optimization_panel.picked_points = []
@@ -161,6 +187,40 @@ class VolumeRenderingMainWindow(QMainWindow):
         
         status = "SET MODE: ON (Pick Points)" if enabled else "SET MODE: OFF (Navigation)"
         self.statusBar().showMessage(status)
+
+    def on_image_roi_mode_changed(self, enabled):
+        renderer = self.rendering_panel.vtk_renderer
+        if not renderer:
+            return
+
+        if enabled and self.optimization_panel.set_btn.isChecked():
+            self.optimization_panel.set_btn.setChecked(False)
+
+        renderer.set_picking_enabled(False)
+        renderer.set_interaction_enabled(not enabled)
+        renderer.set_roi_selection_enabled(enabled)
+        status = (
+            "IMAGE ROI: drag a bounding box on the rendering"
+            if enabled
+            else "IMAGE ROI: selection finished"
+        )
+        self.statusBar().showMessage(status)
+
+    def on_image_roi_changed(self, x_min, y_min, x_max, y_max):
+        self.image_saliency_roi = (
+            float(x_min),
+            float(y_min),
+            float(x_max),
+            float(y_max),
+        )
+        self.optimization_panel.set_image_roi(self.image_saliency_roi)
+        self.statusBar().showMessage(
+            "Image ROI selected. Click Check Saliency to evaluate it."
+        )
+
+    def on_image_roi_cleared(self):
+        self.image_saliency_roi = None
+        self.optimization_panel.clear_image_roi()
 
     def on_point_type_changed(self, p_type):
         if self.rendering_panel.vtk_renderer:
@@ -180,6 +240,252 @@ class VolumeRenderingMainWindow(QMainWindow):
         
         # 로그 출력
         print(f"Point Added: {vtk_x}, {vtk_y} ({p_type})")
+
+    def on_check_image_saliency(self, score_mode):
+        if self.volume_data is None:
+            QMessageBox.warning(
+                self, "Image Saliency", "Load volume data first."
+            )
+            return
+        if self.image_saliency_roi is None:
+            QMessageBox.warning(
+                self,
+                "Image Saliency",
+                "Define a bounding box on the rendering first.",
+            )
+            return
+        if (
+            getattr(self, "saliency_thread", None) is not None
+            and self.saliency_thread.isRunning()
+        ):
+            QMessageBox.information(
+                self,
+                "Image Saliency",
+                "A saliency calculation is already running.",
+            )
+            return
+
+        if self.optimization_panel.image_roi_btn.isChecked():
+            self.optimization_panel.image_roi_btn.setChecked(False)
+
+        self.optimization_panel.set_saliency_busy(True)
+        self.statusBar().showMessage(
+            "Capturing rendering and computing HDCT saliency..."
+        )
+        QApplication.processEvents()
+
+        image_path = self.rendering_panel.save_current_rendering(
+            return_filename=True, force_current_size=True
+        )
+        if not image_path:
+            self.optimization_panel.set_saliency_busy(False)
+            self.statusBar().showMessage(
+                "Image saliency failed: rendering capture failed."
+            )
+            return
+
+        output_dir = os.path.join(".", "resources", "saliency_checks")
+        os.makedirs(output_dir, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        output_path = os.path.join(
+            output_dir, f"hdct_{timestamp}.png"
+        )
+
+        self.active_saliency_score_mode = score_mode
+        self.saliency_thread = QThread(self)
+        self.saliency_worker = HDCTSaliencyCheckWorker(
+            image_path=image_path,
+            output_path=output_path,
+            normalized_roi=self.image_saliency_roi,
+            score_mode=score_mode,
+        )
+        self.saliency_worker.moveToThread(self.saliency_thread)
+        self.saliency_thread.started.connect(self.saliency_worker.run)
+        self.saliency_worker.result_ready.connect(
+            self.on_image_saliency_result
+        )
+        self.saliency_worker.error_occurred.connect(
+            self.on_image_saliency_error
+        )
+        self.saliency_worker.finished.connect(self.saliency_thread.quit)
+        self.saliency_worker.finished.connect(
+            self.saliency_worker.deleteLater
+        )
+        self.saliency_thread.finished.connect(
+            self.on_image_saliency_worker_finished
+        )
+        self.saliency_thread.finished.connect(
+            self.saliency_thread.deleteLater
+        )
+        self.saliency_thread.finished.connect(
+            self._on_saliency_thread_finished
+        )
+        self.saliency_thread.start()
+
+    def on_image_saliency_result(
+        self, saliency_map, score, output_path
+    ):
+        score_mode = getattr(
+            self, "active_saliency_score_mode", "absolute"
+        )
+        self.optimization_panel.set_saliency_result(
+            score, score_mode, output_path
+        )
+        self.statusBar().showMessage(
+            f"HDCT {score_mode} ROI saliency: {score:.3f}"
+        )
+        print(f"[Image Saliency] {score_mode} ROI saliency: {score:.3f}")
+
+    def on_image_saliency_error(self, message):
+        self.statusBar().showMessage("HDCT saliency calculation failed.")
+        QMessageBox.critical(
+            self, "Image Saliency Error", message
+        )
+
+    def on_image_saliency_worker_finished(self):
+        self.optimization_panel.set_saliency_busy(False)
+
+    def start_image_saliency_optimization_process(self, params):
+        if self.volume_data is None:
+            QMessageBox.warning(
+                self, "Image Saliency", "Load volume data first."
+            )
+            return
+        if self.image_saliency_roi is None:
+            QMessageBox.warning(
+                self,
+                "Image Saliency",
+                "Define a bounding box on the rendering first.",
+            )
+            return
+        if getattr(self, "opt_thread", None) is not None and self.opt_thread.isRunning():
+            QMessageBox.information(
+                self,
+                "Image Saliency",
+                "Another optimization is already running.",
+            )
+            return
+
+        if self.optimization_panel.image_roi_btn.isChecked():
+            self.optimization_panel.image_roi_btn.setChecked(False)
+
+        volume_name = getattr(
+            self, "current_volume_name", "Volume"
+        ).replace(" ", "_")
+        initial_nodes = self.tf_panel.tf_widget.get_nodes()
+
+        # Segmentation이 로드되어 있으면, Visibility 값을 매 evaluation마다
+        # 참고용으로 출력하기 위한 monitor를 함께 준비
+        segmentation_visibility_optimizer = None
+        if self.segmentation_data is not None:
+            camera = self.rendering_panel.vtk_renderer.renderer.GetActiveCamera()
+            camera_info = {
+                'position': camera.GetPosition(),
+                'focal_point': camera.GetFocalPoint(),
+                'view_up': camera.GetViewUp(),
+                'view_angle': camera.GetViewAngle(),
+            }
+            try:
+                from src.core.visibility_optimizer import VisibilityOptimizer
+                import torch
+                if torch.cuda.is_available():
+                    device = 'cuda'
+                elif torch.backends.mps.is_available():
+                    device = 'mps'
+                else:
+                    device = 'cpu'
+                segmentation_visibility_optimizer = VisibilityOptimizer(
+                    volume_data=self.volume_data,
+                    spacing=self.voxel_spacing,
+                    initial_nodes=initial_nodes,
+                    camera_info=camera_info,
+                    segmentation_mask=self.segmentation_data,
+                    device=device,
+                )
+            except Exception as e:
+                print(f"⚠️ Segmentation visibility monitor init failed: {e}")
+
+        self.opt_thread = QThread(self)
+        self.opt_worker = ImageSaliencyOptimizationWorker(
+            initial_nodes=initial_nodes,
+            normalized_roi=self.image_saliency_roi,
+            target_saliency=params["target_saliency"],
+            score_mode=params["score_mode"],
+            max_iterations=params["maxiter"],
+            tolerance=params["ftol"],
+            opacity_step=params["opacity_step"],
+            volume_name=volume_name,
+            segmentation_visibility_optimizer=segmentation_visibility_optimizer,
+        )
+        self.opt_worker.moveToThread(self.opt_thread)
+        self.opt_thread.started.connect(self.opt_worker.run)
+        self.opt_worker.request_render_sync.connect(
+            self.handle_sync_render_request
+        )
+        self.opt_worker.progress.connect(
+            self.on_image_saliency_optimization_progress
+        )
+        self.opt_worker.summary_ready.connect(
+            self.on_image_saliency_optimization_summary
+        )
+        self.opt_worker.result_ready.connect(
+            self.on_optimization_finished
+        )
+        self.opt_worker.error_occurred.connect(
+            self.on_image_saliency_optimization_error
+        )
+        self.opt_worker.finished.connect(self.opt_thread.quit)
+        self.opt_worker.finished.connect(self.opt_worker.deleteLater)
+        self.opt_thread.finished.connect(
+            self.on_image_saliency_optimization_thread_finished
+        )
+        self.opt_thread.finished.connect(self.opt_thread.deleteLater)
+        self.opt_thread.finished.connect(self._on_optimization_thread_finished)
+
+        self.optimization_panel.set_image_optimization_busy(True)
+        self.statusBar().showMessage(
+            "Starting image-based saliency optimization..."
+        )
+        self.opt_thread.start()
+
+    def on_image_saliency_optimization_progress(
+        self, evaluation, score, loss
+    ):
+        self.statusBar().showMessage(
+            f"Image saliency evaluation {evaluation}: "
+            f"score={score:.3f}, loss={loss:.3f}"
+        )
+        print(
+            f"[Image Saliency] evaluation {evaluation}: "
+            f"score={score:.3f}, loss={loss:.3f}"
+        )
+
+    def on_image_saliency_optimization_summary(self, summary):
+        self.last_image_saliency_summary = summary
+        print("Image saliency optimization summary:", summary)
+
+    def on_image_saliency_optimization_error(self, message):
+        self.statusBar().showMessage(
+            "Image-based saliency optimization failed."
+        )
+        QMessageBox.critical(
+            self, "Image Saliency Optimization", message
+        )
+
+    def on_image_saliency_optimization_thread_finished(self):
+        self.optimization_panel.set_image_optimization_busy(False)
+
+    def _on_optimization_thread_finished(self):
+        # QThread.finished fires just before the deleteLater-scheduled C++
+        # object is actually destroyed; null the Python reference here so
+        # later isRunning()/etc. checks never touch a dangling wrapper
+        # (RuntimeError: wrapped C/C++ object of type QThread has been deleted).
+        self.opt_thread = None
+        self.opt_worker = None
+
+    def _on_saliency_thread_finished(self):
+        self.saliency_thread = None
+        self.saliency_worker = None
 
     def on_check_sam(self):
         """SAM Check 버튼 클릭 시 실행"""
@@ -258,6 +564,33 @@ class VolumeRenderingMainWindow(QMainWindow):
             
         print(f"🔄 View Updated: {len(points_list)} points loaded/cleared.")
 
+    def on_rendering_saved(self, image_path):
+        """Save Image 클릭 시 호출. 입력으로 로드된 3D segmentation이 있으면 같은 뷰로 같이 저장."""
+        if self.segmentation_data is None:
+            return
+
+        vtk_renderer = self.rendering_panel.vtk_renderer
+        if not vtk_renderer:
+            return
+
+        base, ext = os.path.splitext(image_path)
+        seg_path = f"{base}_seg{ext}"
+        use_square = self.rendering_panel.save_square_radio.isChecked()
+
+        try:
+            ok = vtk_renderer.save_segmentation_snapshot(
+                self.segmentation_data, seg_path, use_square_ratio=use_square
+            )
+            if ok:
+                self.statusBar().showMessage(
+                    f"Rendering + Segmentation saved: {os.path.basename(seg_path)}"
+                )
+                print(f"💾 Segmentation view saved alongside rendering: {seg_path}")
+            else:
+                print("❌ Failed to save segmentation view alongside rendering.")
+        except Exception as e:
+            print(f"❌ Failed to save segmentation view alongside rendering: {e}")
+
     # --- SAM 관련 핸들러들 ---
     def on_mask(self, result):
 
@@ -281,6 +614,29 @@ class VolumeRenderingMainWindow(QMainWindow):
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         file_name = f"mask_{timestamp}.png"
         file_path = os.path.join(save_dir, file_name)
+
+        # --- Confidence heatmap 저장 (turbo, mask 내부만) ---
+        if sam_logits is not None:
+            import matplotlib.cm as cm
+
+            # per-pixel confidence = sigmoid(logits)
+            conf = 1.0 / (1.0 + np.exp(-sam_logits))   # (H, W), 0~1
+
+            # mask 내부만: 바깥은 0으로
+            conf_masked = np.where(mask > 0, conf, 0.0)
+
+            # turbo 컬러맵 적용 (0~1 -> RGBA)
+            rgba = cm.get_cmap('turbo')(conf_masked)          # (H, W, 4), float 0~1
+            rgb = (rgba[:, :, :3] * 255).astype(np.uint8)     # (H, W, 3)
+
+            # mask 바깥은 검게 (turbo의 0값 색이 남지 않도록)
+            rgb[mask == 0] = 255
+
+            conf_name = f"conf_{timestamp}.png"
+            conf_path = os.path.join(save_dir, conf_name)
+            Image.fromarray(rgb).save(conf_path)
+            print(f"   Confidence heatmap saved: {conf_name}")
+
 
         try:
             # Boolean(True/False) -> uint8(255/0) 변환
@@ -552,7 +908,7 @@ class VolumeRenderingMainWindow(QMainWindow):
         
         mask_img = Image.fromarray((mask * 255).astype(np.uint8))
         mask_img.save(mask_path)
-        
+
         self.statusBar().showMessage(f"Text SAM completed. Mask saved to: {mask_path}")
         print(f"💾 Mask saved: {mask_path}")
 
@@ -769,6 +1125,20 @@ class VolumeRenderingMainWindow(QMainWindow):
             
             print(f"✅ Optimizer initialized. Mode: {'PyTorch(Adam)' if use_pytorch else 'Nelder-Mead'}")
 
+            # Segmentation이 로드되어 있으면, Visibility 값을 매 iter마다
+            # 참고용으로 출력하기 위한 monitor를 함께 준비 (모드 전환은 아님)
+            if self.segmentation_data is not None:
+                try:
+                    self.opt_worker.set_visibility_optimizer(
+                        volume_data=volume_data,
+                        spacing=spacing,
+                        initial_nodes=initial_nodes,
+                        camera_info=camera_info,
+                        segmentation_mask=self.segmentation_data,
+                    )
+                except Exception as e:
+                    print(f"⚠️ Segmentation visibility monitor init failed: {e}")
+
         except Exception as e:
             print(f"❌ Optimizer initialization failed: {e}")
             import traceback
@@ -783,6 +1153,7 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.opt_worker.finished.connect(self.opt_thread.quit)
         self.opt_worker.finished.connect(self.opt_worker.deleteLater)
         self.opt_thread.finished.connect(self.opt_thread.deleteLater)
+        self.opt_thread.finished.connect(self._on_optimization_thread_finished)
         
         self.opt_worker.grid_samples_ready.connect(self.on_grid_samples_ready)
         self.opt_worker.renderer_ref = self.rendering_panel.vtk_renderer
@@ -818,7 +1189,13 @@ class VolumeRenderingMainWindow(QMainWindow):
             render_window.Render()
         
         # 4. 화면 캡처 (이제 바뀐 화면이 캡처됨)
-        image_path = self.rendering_panel.save_current_rendering(return_filename=True)
+        force_current_size = getattr(
+            self.opt_worker, "requires_current_render_size", False
+        )
+        image_path = self.rendering_panel.save_current_rendering(
+            return_filename=True,
+            force_current_size=force_current_size,
+        )
         
         # 4. 결과 경로를 워커에게 전달하고 워커 깨움
         self.opt_worker.set_rendered_image(image_path)
@@ -891,6 +1268,7 @@ class VolumeRenderingMainWindow(QMainWindow):
                 initial_nodes=initial_nodes,
                 camera_info=camera_info,
                 segmentation_mask=self.segmentation_data,
+                target_visibility=params.get('target_visibility'),
             )
             
             self.opt_worker.use_visibility = True
@@ -913,6 +1291,7 @@ class VolumeRenderingMainWindow(QMainWindow):
         self.opt_worker.finished.connect(self.opt_thread.quit)
         self.opt_worker.finished.connect(self.opt_worker.deleteLater)
         self.opt_thread.finished.connect(self.opt_thread.deleteLater)
+        self.opt_thread.finished.connect(self._on_optimization_thread_finished)
         
         self.opt_worker.request_render_sync.connect(self.handle_sync_render_request)
         self.opt_worker.result_ready.connect(self.on_optimization_finished)
@@ -972,13 +1351,22 @@ class VolumeRenderingMainWindow(QMainWindow):
     def closeEvent(self, event):
         """애플리케이션 종료 시 안전한 정리"""
         # 1. 최적화 스레드가 실행 중이면 중단 요청
-        if hasattr(self, 'opt_thread') and self.opt_thread.isRunning():
+        if getattr(self, 'opt_thread', None) is not None and self.opt_thread.isRunning():
             self.opt_thread.quit()
             if not self.opt_thread.wait(3000):  # 3초 대기
                 self.opt_thread.terminate()
                 self.opt_thread.wait()
-        
+
         # 2. SAM 서비스 종료 (QThread 정리)
+        if (
+            getattr(self, "saliency_thread", None) is not None
+            and self.saliency_thread.isRunning()
+        ):
+            self.saliency_thread.quit()
+            if not self.saliency_thread.wait(3000):
+                self.saliency_thread.terminate()
+                self.saliency_thread.wait()
+
         if hasattr(self, 'sam_model'):
             self.sam_model.shutdown()
         

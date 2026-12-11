@@ -1,53 +1,40 @@
-# ------------------------------
-# Python cache & bytecode
-# ------------------------------
+# Python and environments
 __pycache__/
 *.py[cod]
 *.so
 *.pyd
-
-# Jupyter Notebook checkpoints
-.ipynb_checkpoints/
-.history/
-
-# Virtual environments
 .venv/
 venv/
 env/
-
-# Distribution / packaging
 build/
 dist/
 *.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
 
-# Logs
-*.log
-
-# OS-specific
-.DS_Store
-Thumbs.db
-
-# IDE / Editor settings
+# Local settings and credentials
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+.history/
 .vscode/
 .idea/
-
-# ------------------------------
-# Python cache & bytecode
-# ------------------------------
-__pycache__/
-**/__pycache__/
-*.py[cod]
-*.so
-*.pyd
-.history/
-
-# ------------------------------
-# Project-specific
-# ------------------------------
-resources/
-
-# macOS metadata
 .DS_Store
-**/.DS_Store
 ._*
-**/._*
+Thumbs.db
+*.log
+
+# Local volumes, model weights, and experimental outputs
+/resources/
+/ray_profiles_sam_points/
+/ray_profiles_debug.png
+*.nii
+*.nii.gz
+*.dcm
+*.raw
+*.npy
+*.npz
+*.pt
+*.pth
+*.safetensors

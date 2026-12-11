@@ -789,7 +789,7 @@ class DiffOptimizer:
             image_path = self.external_image_path
             self.external_image_ready = False
             image_tensor = self.renderer.render(self.tf)
-            self._save_tf_visualization()
+            # self._save_tf_visualization()
         else:
             image_tensor = self.renderer.render(self.tf)
             image_path = self._save_image(image_tensor)

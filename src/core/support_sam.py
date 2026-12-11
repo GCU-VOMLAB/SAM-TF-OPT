@@ -42,7 +42,11 @@ class _SAMWorker(QObject):
             if not self._sam.is_loaded:
                 self._sam.load_model()
 
-            mask, logits = self._sam.predict(image_path, points, labels)
+            import time
+            _t0 = time.perf_counter()
+            mask, logits = self._sam.predict(image_path, points, labels)   # ← 기존 45행
+            print(f"⏱️ SAM processing time: {(time.perf_counter()-_t0)*1000:.0f}ms")
+
             self.predicted.emit((mask, logits))
         except Exception:
             self.error.emit(traceback.format_exc())

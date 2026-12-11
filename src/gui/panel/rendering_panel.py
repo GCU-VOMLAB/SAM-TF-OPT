@@ -247,15 +247,26 @@ class RenderingPanel(BasePanel):
     # 파일 저장/로드
     # ============================================================
 
-    def save_current_rendering(self, return_filename=False):
+    def save_current_rendering(
+        self, return_filename=False, force_current_size=False
+    ):
         if not self.vtk_renderer:
             QMessageBox.critical(self, "Error", "VTK 렌더러가 초기화되지 않았습니다.")
             return
-        self.set_overlay_visible(False)
-        use_square = self.save_square_radio.isChecked()
-        filename = self.vtk_renderer.save_current_rendering(use_square_ratio=use_square)
-
-        self.set_overlay_visible(True)
+        point_overlay_visible = self.vtk_renderer.point_overlay.visible
+        roi_overlay_visible = self.vtk_renderer.roi_overlay.visible
+        self.vtk_renderer.set_overlay_visible(False)
+        self.vtk_renderer.set_roi_overlay_visible(False)
+        use_square = (
+            self.save_square_radio.isChecked() and not force_current_size
+        )
+        try:
+            filename = self.vtk_renderer.save_current_rendering(
+                use_square_ratio=use_square
+            )
+        finally:
+            self.vtk_renderer.set_overlay_visible(point_overlay_visible)
+            self.vtk_renderer.set_roi_overlay_visible(roi_overlay_visible)
         if return_filename:
             return filename
         

@@ -1,0 +1,11 @@
+PyQt6
+vtk
+numpy
+scipy
+nibabel
+Pillow
+matplotlib
+torch
+kornia
+transformers>=5.0.0
+huggingface-hub

@@ -17,8 +17,6 @@ os.environ['MESA_GL_VERSION_OVERRIDE'] = '3.2'
 os.environ['VTK_USE_OSMESA'] = '1'
 
 def main():
-    clear_python_cache()
-    
     # ⭐ SAM3 모델은 SAMWrapper에서 자동으로 캐시 확인 및 다운로드 처리
     # 별도의 check_and_download_model() 함수 호출 불필요
     
@@ -69,35 +67,6 @@ def main():
         gc.collect()
     
     return exit_code
-
-def clear_python_cache():
-    """Python 캐시 파일들 정리"""
-    import shutil
-    import glob
-    
-    try:
-        cache_dirs = []
-        for root, dirs, files in os.walk('.'):
-            for dir_name in dirs:
-                if dir_name == '__pycache__':
-                    cache_path = os.path.join(root, dir_name)
-                    cache_dirs.append(cache_path)
-        
-        for cache_dir in cache_dirs:
-            try:
-                shutil.rmtree(cache_dir)
-            except Exception as e:
-                pass
-        
-        pyc_files = glob.glob('**/*.pyc', recursive=True)
-        for pyc_file in pyc_files:
-            try:
-                os.remove(pyc_file)
-            except Exception as e:
-                pass
-        
-    except Exception as e:
-        print(f"❌ 캐시 정리 중 오류: {e}")
 
 if __name__ == "__main__":
     exit_code = main()

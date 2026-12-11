@@ -117,7 +117,7 @@ class OptimizationWorker(QObject):
         )
 
     def set_visibility_optimizer(self, volume_data, spacing, initial_nodes, camera_info,
-                                  segmentation_mask):
+                                  segmentation_mask, target_visibility=None):
         """[NEW] Visibility-based Optimizer 설정"""
         from src.core.visibility_optimizer import VisibilityOptimizer
         import torch
@@ -139,6 +139,7 @@ class OptimizationWorker(QObject):
             camera_info=camera_info,
             segmentation_mask=segmentation_mask,
             device=device,
+            target_visibility=target_visibility,
         )
 
     def setup_result_folders(self):
@@ -535,10 +536,13 @@ class OptimizationWorker(QObject):
                 raise ValueError("Optimizer has not been initialized. Call set_pytorch_optimizer first.")
 
             # Adam (PyTorch Loop) vs Nelder-Mead 분기
-            if self.use_pytorch: 
-                final_nodes = self._run_pytorch_optimization() # Adam 방식
+            if self.use_pytorch:
+                _opt_t0 = time.perf_counter()
+                final_nodes = self._run_pytorch_optimization()   # ← 기존 495행
+                _opt = time.perf_counter() - _opt_t0
+                print(f"⏱️ Optimization loop time: {_opt*1000:.0f}ms ({_opt:.2f}s)")
             else:
-                final_nodes = self._run_nelder_mead_optimization() # Nelder-Mead 방식
+                final_nodes = self._run_nelder_mead_optimization()
             
             self.result_ready.emit(final_nodes)
         except Exception as e:
@@ -607,7 +611,9 @@ class OptimizationWorker(QObject):
     def _run_pytorch_optimization(self):
         """PyTorch 최적화 실행 (VTK 렌더링 동기화 지원)"""
         num_iterations = 100
-        
+        first_seg_vis = None
+        last_seg_vis = None
+
         for i in range(num_iterations):
             # VTK 렌더링 사용 시 이미지 먼저 요청
             if self.pytorch_optimizer.use_vtk_rendering:
@@ -633,7 +639,15 @@ class OptimizationWorker(QObject):
                 continue
             
             print(f"[PyTorch] Iteration {i + 1}/{num_iterations}: Loss={result['loss']:.4f}")
-                
+
+            if self.visibility_optimizer is not None:
+                from src.core.visibility_optimizer import score_segmentation_visibility
+                seg_vis = score_segmentation_visibility(self.visibility_optimizer, result['nodes'])
+                print(f"[Segmentation Visibility] Iteration {i + 1}: V={seg_vis:.4f}")
+                if first_seg_vis is None:
+                    first_seg_vis = seg_vis
+                last_seg_vis = seg_vis
+
             # 시각화 실험
             # # [NEW] 첫 iteration에서 grid samples 3D 시각화 후 중단
             # if i == 0:
@@ -652,16 +666,16 @@ class OptimizationWorker(QObject):
 
 
             # iteration 결과 저장
-            if hasattr(self.pytorch_optimizer, 'last_full_mask'):
-                self.save_iteration_results(
-                    image_path=self.latest_image_path if self.pytorch_optimizer.use_vtk_rendering else result.get('image_path'),
-                    full_mask=self.pytorch_optimizer.last_full_mask,
-                    visible_mask=self.pytorch_optimizer.last_visible_mask,
-                    new_nodes=result['nodes'],
-                    visible_samples=self.pytorch_optimizer.last_visible_samples,
-                    all_samples=self.pytorch_optimizer.last_grid_samples,
-                    visibility_results=getattr(self.pytorch_optimizer, 'last_visibility_results', None)
-                )
+            # if hasattr(self.pytorch_optimizer, 'last_full_mask'):
+            #     self.save_iteration_results(
+            #         image_path=self.latest_image_path if self.pytorch_optimizer.use_vtk_rendering else result.get('image_path'),
+            #         full_mask=self.pytorch_optimizer.last_full_mask,
+            #         visible_mask=self.pytorch_optimizer.last_visible_mask,
+            #         new_nodes=result['nodes'],
+            #         visible_samples=self.pytorch_optimizer.last_visible_samples,
+            #         all_samples=self.pytorch_optimizer.last_grid_samples,
+            #         visibility_results=getattr(self.pytorch_optimizer, 'last_visibility_results', None)
+            #     )
 
             if result.get('converged', False):
                 print(f"✅ Early stopping at iteration {i + 1}")
@@ -669,7 +683,12 @@ class OptimizationWorker(QObject):
             
             if (i + 1) % 10 == 0 and not self.pytorch_optimizer.use_vtk_rendering:
                 self.request_render_sync.emit(result['nodes'])
-        
+
+        if last_seg_vis is not None:
+            print(
+                f"[Segmentation Visibility] {first_seg_vis:.4f} -> {last_seg_vis:.4f}"
+            )
+
         return self.pytorch_optimizer.get_best_nodes()
     
 

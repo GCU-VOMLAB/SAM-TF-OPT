@@ -2,8 +2,10 @@ import json
 import os
 import numpy as np
 from datetime import datetime
-from PyQt6.QtWidgets import (QHBoxLayout, QLabel, QPushButton, 
-                           QSlider, QButtonGroup, QFileDialog, QSizePolicy, QMessageBox, QDoubleSpinBox,QLineEdit)
+from PyQt6.QtWidgets import (QHBoxLayout, QGridLayout, QLabel, QPushButton,
+                           QSlider, QButtonGroup, QFileDialog, QSizePolicy,
+                           QMessageBox, QDoubleSpinBox, QLineEdit, QComboBox,
+                           QSpinBox)
 from PyQt6.QtCore import pyqtSignal, Qt
 from PyQt6.QtGui import QPixmap, QImage
 from src.gui.panel.base_panel import BasePanel
@@ -29,6 +31,9 @@ class OptimizationPanel(BasePanel):
 
     # [NEW] Visibility-based optimization 시그널
     run_visibility_optimization_requested = pyqtSignal(dict)
+    image_roi_mode_changed = pyqtSignal(bool)
+    check_image_saliency_requested = pyqtSignal(str)
+    run_image_saliency_optimization_requested = pyqtSignal(dict)
 
     def __init__(self):
         self.is_set_mode = False
@@ -36,6 +41,7 @@ class OptimizationPanel(BasePanel):
         self.picked_points = [] 
         self.last_analyzer_result = None
         self.last_text_analyzer_result = None
+        self.image_roi = None
         super().__init__("Optimization & SAM", collapsible=False)
 
     def setup_content(self):
@@ -138,15 +144,35 @@ class OptimizationPanel(BasePanel):
         self.spin_ftol.setToolTip("Function Tolerance (종료 기준)")
         self.spin_ftol.setFixedWidth(100)
         opt_layout.addWidget(self.spin_ftol)
-        
+
+        # Target Visibility SpinBox (Visibility-based mode 전용)
+        opt_layout.addWidget(QLabel(" Target Vis:"))
+        self.target_visibility_spin = QDoubleSpinBox()
+        self.target_visibility_spin.setRange(0.0, 1.0)
+        self.target_visibility_spin.setDecimals(3)
+        self.target_visibility_spin.setSingleStep(0.01)
+        self.target_visibility_spin.setValue(0.407)
+        self.target_visibility_spin.setToolTip(
+            "Visibility-based mode: target visibility to reach "
+            "(V = Σ T(p)·O(p))"
+        )
+        self.target_visibility_spin.setFixedWidth(80)
+        opt_layout.addWidget(self.target_visibility_spin)
+
         self.content_layout.addWidget(opt_group)
         
         # ⭐ [NEW] Optimizer Selection
-        optimizer_group, optimizer_layout = self.create_group_box("", "horizontal")
-        optimizer_layout.setContentsMargins(10, 5, 10, 5)
-        optimizer_layout.setSpacing(10)
+        optimizer_group, optimizer_outer_layout = self.create_group_box(
+            "", "vertical"
+        )
+        optimizer_outer_layout.setContentsMargins(10, 5, 10, 5)
+        optimizer_outer_layout.setSpacing(6)
 
-        optimizer_layout.addWidget(QLabel(" Method:"))
+        optimizer_outer_layout.addWidget(QLabel(" Method:"))
+
+        optimizer_layout = QGridLayout()
+        optimizer_layout.setSpacing(10)
+        optimizer_outer_layout.addLayout(optimizer_layout)
 
         self.nelder_mead_radio = QPushButton("Visibility-based (Comp.)")
         self.nelder_mead_radio.setCheckable(True)
@@ -158,13 +184,25 @@ class OptimizationPanel(BasePanel):
         self.pytorch_radio.setChecked(True)
         self.pytorch_radio.setStyleSheet(base_btn_style)
 
+        self.image_saliency_radio = QPushButton("Image Saliency (HDCT)")
+        self.image_saliency_radio.setCheckable(True)
+        self.image_saliency_radio.setStyleSheet(base_btn_style)
+        self.image_saliency_radio.setToolTip(
+            "Optimize TF opacity to match the target ROI saliency."
+        )
+
         self.optimizer_button_group = QButtonGroup(self)
         self.optimizer_button_group.addButton(self.nelder_mead_radio)
         self.optimizer_button_group.addButton(self.pytorch_radio)
+        self.optimizer_button_group.addButton(self.image_saliency_radio)
 
-        for btn in [self.nelder_mead_radio, self.pytorch_radio]:
+        grid_positions = [(0, 0), (0, 1), (1, 0)]
+        for btn, (row, col) in zip(
+            [self.nelder_mead_radio, self.pytorch_radio, self.image_saliency_radio],
+            grid_positions,
+        ):
             btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            optimizer_layout.addWidget(btn)
+            optimizer_layout.addWidget(btn, row, col)
 
         self.content_layout.addWidget(optimizer_group)
 
@@ -201,6 +239,66 @@ class OptimizationPanel(BasePanel):
         
         self.content_layout.addWidget(text_group)
 
+        image_group, image_layout = self.create_group_box(
+            "Image-based Saliency", "horizontal"
+        )
+        image_layout.setContentsMargins(10, 5, 10, 5)
+        image_layout.setSpacing(6)
+
+        self.image_roi_btn = QPushButton("Define ROI")
+        self.image_roi_btn.setCheckable(True)
+        self.image_roi_btn.setStyleSheet(base_btn_style)
+        self.image_roi_btn.setToolTip(
+            "Drag a rectangle over the volume rendering."
+        )
+
+        self.saliency_score_mode = QComboBox()
+        self.saliency_score_mode.addItem("Absolute", "absolute")
+        self.saliency_score_mode.addItem("Relative", "relative")
+        self.saliency_score_mode.setToolTip(
+            "Absolute: mean non-zero ROI saliency. "
+            "Relative: ROI share of total saliency."
+        )
+
+        self.check_image_saliency_btn = QPushButton("Check Saliency")
+        self.check_image_saliency_btn.setStyleSheet(base_btn_style)
+
+        self.image_roi_label = QLabel("ROI: not selected")
+        self.image_roi_label.setMinimumWidth(145)
+
+        image_layout.addWidget(self.image_roi_btn)
+        image_layout.addWidget(self.saliency_score_mode)
+        image_layout.addWidget(self.check_image_saliency_btn)
+        image_layout.addWidget(self.image_roi_label, stretch=1)
+        self.content_layout.addWidget(image_group)
+
+        image_params_group, image_params_layout = self.create_group_box(
+            "", "horizontal"
+        )
+        image_params_layout.setContentsMargins(10, 3, 10, 3)
+        image_params_layout.addWidget(QLabel("Target:"))
+
+        self.target_saliency_spin = QDoubleSpinBox()
+        self.target_saliency_spin.setRange(0.0, 255.0)
+        self.target_saliency_spin.setDecimals(2)
+        self.target_saliency_spin.setValue(128.0)
+        image_params_layout.addWidget(self.target_saliency_spin)
+
+        image_params_layout.addWidget(QLabel("Step:"))
+        self.opacity_step_spin = QDoubleSpinBox()
+        self.opacity_step_spin.setRange(1.0, 50.0)
+        self.opacity_step_spin.setDecimals(1)
+        self.opacity_step_spin.setValue(5.0)
+        self.opacity_step_spin.setSuffix(" /255")
+        image_params_layout.addWidget(self.opacity_step_spin)
+
+        image_params_layout.addWidget(QLabel("Image Maxiter:"))
+        self.image_maxiter_spin = QSpinBox()
+        self.image_maxiter_spin.setRange(1, 100)
+        self.image_maxiter_spin.setValue(10)
+        image_params_layout.addWidget(self.image_maxiter_spin)
+        self.content_layout.addWidget(image_params_group)
+
         # 시그널 연결
         self.set_btn.toggled.connect(self.on_set_mode_toggled)
         self.pos_btn.clicked.connect(lambda: self.change_point_type("positive"))
@@ -214,8 +312,71 @@ class OptimizationPanel(BasePanel):
 
         # [NEW] 시그널 연결
         self.text_run_btn.clicked.connect(self.on_run_text_sam_clicked)
+        self.image_roi_btn.toggled.connect(
+            self.on_image_roi_mode_toggled
+        )
+        self.check_image_saliency_btn.clicked.connect(
+            self.on_check_image_saliency_clicked
+        )
 
     # 텍스트 SAM 버튼 클릭 핸들러
+    def on_image_roi_mode_toggled(self, checked):
+        self.image_roi_btn.setText(
+            "Finish ROI" if checked else "Define ROI"
+        )
+        self.image_roi_mode_changed.emit(checked)
+
+    def on_check_image_saliency_clicked(self):
+        if self.image_roi is None:
+            QMessageBox.warning(
+                self,
+                "Image Saliency",
+                "Define a bounding box on the rendering first.",
+            )
+            return
+        self.check_image_saliency_requested.emit(
+            self.saliency_score_mode.currentData()
+        )
+
+    def set_image_roi(self, roi):
+        self.image_roi = tuple(float(value) for value in roi)
+        x0, y0, x1, y1 = self.image_roi
+        self.image_roi_label.setText(
+            f"ROI: ({x0:.2f}, {y0:.2f})-({x1:.2f}, {y1:.2f})"
+        )
+
+    def clear_image_roi(self):
+        self.image_roi = None
+        self.image_roi_label.setText("ROI: not selected")
+
+    def set_saliency_busy(self, busy):
+        self.check_image_saliency_btn.setEnabled(not busy)
+        self.image_roi_btn.setEnabled(not busy)
+        self.check_image_saliency_btn.setText(
+            "Computing..." if busy else "Check Saliency"
+        )
+
+    def set_image_optimization_busy(self, busy):
+        enabled = not busy
+        self.run_btn.setEnabled(enabled)
+        self.image_roi_btn.setEnabled(enabled)
+        self.check_image_saliency_btn.setEnabled(enabled)
+        self.image_saliency_radio.setEnabled(enabled)
+        self.nelder_mead_radio.setEnabled(enabled)
+        self.pytorch_radio.setEnabled(enabled)
+        self.target_saliency_spin.setEnabled(enabled)
+        self.opacity_step_spin.setEnabled(enabled)
+        self.image_maxiter_spin.setEnabled(enabled)
+        self.run_btn.setText(
+            "Optimizing Saliency..." if busy else "?? Run Optimization"
+        )
+
+    def set_saliency_result(self, score, score_mode, image_path):
+        self.image_roi_label.setText(
+            f"{score_mode.title()}: {score:.3f}"
+        )
+        self.set_image_by_path(image_path)
+
     def on_run_text_sam_clicked(self):
         """텍스트 SAM 실행 버튼 클릭 핸들러"""
         text = self.text_input.text().strip()
@@ -233,11 +394,30 @@ class OptimizationPanel(BasePanel):
         직접 로직을 돌리지 않고 파라미터만 모아서 MainWindow로 시그널 발송
         """
         # Visibility-based mode: segmentation 필요, SAM 불필요
+        if self.image_saliency_radio.isChecked():
+            if self.image_roi is None:
+                QMessageBox.warning(
+                    self,
+                    "Image Saliency",
+                    "Define a bounding box on the rendering first.",
+                )
+                return
+            params = {
+                "target_saliency": self.target_saliency_spin.value(),
+                "score_mode": self.saliency_score_mode.currentData(),
+                "opacity_step": self.opacity_step_spin.value() / 255.0,
+                "maxiter": self.image_maxiter_spin.value(),
+                "ftol": self.spin_ftol.value(),
+            }
+            self.run_image_saliency_optimization_requested.emit(params)
+            return
+
         if self.nelder_mead_radio.isChecked():
             params = {
                 'maxiter': self.thresh_slider.value(),
                 'ftol': self.spin_ftol.value(),
                 'use_visibility': True,
+                'target_visibility': self.target_visibility_spin.value(),
             }
             self.run_visibility_optimization_requested.emit(params)
             return
